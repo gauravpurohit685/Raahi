@@ -1,0 +1,12 @@
+# Next.js / Dependencies
+node_modules/
+.next/
+.next-verify/
+out/
+next-env.d.ts
+
+# Environment & Secrets (never commit local keys)
+.env
+.env.local
+.env.*.local
+!.env.example

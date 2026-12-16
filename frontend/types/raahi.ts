@@ -1,0 +1,829 @@
+export type PaymentModel = "active_route" | "fixed_shift";
+export type RoutingProvider = "offline_haversine" | "osrm" | "local_json";
+export type RoutingMode =
+  | "offline_estimated"
+  | "osrm_cached"
+  | "osrm_live"
+  | "osrm_fallback_offline"
+  | "local_json";
+
+export interface ScenarioSettings {
+  depot_id: string;
+  depot_name: string;
+  depot_lat: number;
+  depot_lon: number;
+  num_riders: number;
+  rider_capacity_g: number;
+  shift_start_s: number;
+  shift_end_s: number;
+  detour_factor: number;
+  speed_kmh: number;
+  entry_service_min: number;
+  per_parcel_service_min: number;
+  travel_rate_per_km: number;
+  labour_rate_per_min: number;
+  retry_cost_rs: number;
+  contact_cost_rs: number;
+  review_threshold: number;
+  solver_seed: number;
+  solver_max_iterations: number;
+  payment_model: PaymentModel;
+  routing_provider: RoutingProvider;
+  osrm_base_url: string;
+  osrm_profile: string;
+  failure_prevalence_target: number | null;
+}
+
+export interface HealthResponse {
+  status: string;
+  active_batch_id: string;
+  order_count: number;
+  risk_model_available: boolean;
+  risk_model_version: string;
+  routing_provider: RoutingProvider;
+  routing_mode?: RoutingMode;
+  cache_hit?: boolean;
+  matrix_source: string;
+  fallback_used: boolean;
+  stale_plans: boolean;
+}
+
+export interface ScenariosResponse {
+  active_batch_id: string;
+  active_meta: {
+    batch_id: string;
+    batch_name: string;
+    planning_date: string;
+    source_label: string;
+    created_at_ist: string;
+  };
+  settings: ScenarioSettings;
+  snapshot_settings: ScenarioSettings;
+  snapshot_id: string;
+  snapshot_version: number;
+  stale_plans: boolean;
+  contact_count: number;
+  batches: Array<{
+    batch_id: string;
+    batch_name: string;
+    planning_date: string;
+    source_label: string;
+    created_at_ist: string;
+    order_count: number;
+  }>;
+}
+
+export interface OrderItem {
+  order_id: string;
+  date: string;
+  entrance_id: string;
+  lat: number;
+  lon: number;
+  weight_g: number;
+  window_start_ist: string;
+  window_end_ist: string;
+  window_start_s: number;
+  window_end_s: number;
+  effective_start_ist: string;
+  effective_end_ist: string;
+  payment: "COD" | "prepaid";
+  address_type: "home" | "office";
+  address_complete: number;
+  prior_attempts: number;
+  prior_failures: number;
+  preferred_slot: string;
+  confirmed_start_ist: string | null;
+  confirmed_end_ist: string | null;
+  has_confirmation: boolean;
+  assigned_rider: string | null;
+  assigned_visit_id: string | null;
+  eta_ist: string | null;
+  eta_slot: string | null;
+  failure_prob: number | null;
+  delivery_status: string;
+}
+
+export interface OrdersResponse {
+  batch_id: string;
+  total: number;
+  page: number;
+  page_size: number;
+  items: OrderItem[];
+}
+
+export interface RouteGeometryItem {
+  rider_id: string;
+  geometry_source: "osrm_road" | "schematic";
+  cache_hit?: boolean;
+  coordinates: [number, number][];
+  stop_count: number;
+  parcel_count: number;
+  distance_km: number;
+  paid_min: number;
+  departure_ist: string;
+  return_ist: string;
+  peak_load_g: number;
+  capacity_g: number;
+}
+
+export interface RouteGeometryResponse {
+  plan_name: string;
+  depot: {
+    depot_id: string;
+    depot_name: string;
+    lat: number;
+    lon: number;
+  };
+  routing_provider: RoutingProvider;
+  routing_mode?: RoutingMode;
+  cache_hit?: boolean;
+  matrix_source: string;
+  is_estimated: boolean;
+  fallback_used: boolean;
+  fallback_reason: string;
+  attribution: string;
+  routes: RouteGeometryItem[];
+}
+
+export interface DeliveryAttempt {
+  attempt_id: number;
+  batch_id: string;
+  order_id: string;
+  rider_id: string;
+  attempt_number: number;
+  status: "delivered" | "failed";
+  failure_reason: string;
+  recorded_at_ist: string;
+}
+
+export interface RiderStopParcel {
+  order_id: string;
+  weight_g: number;
+  payment: string;
+  address_type: string;
+  promised_window_ist: string;
+  confirmed_window_ist: string | null;
+  failure_prob: number | null;
+  delivery_status: "pending" | "delivered" | "failed";
+  attempts: DeliveryAttempt[];
+}
+
+export interface RiderStop {
+  sequence: number;
+  visit_id: string;
+  entrance_id: string;
+  lat: number;
+  lon: number;
+  arrival_ist: string;
+  wait_min: number;
+  service_start_ist: string;
+  service_end_ist: string;
+  eta_slot: string;
+  visit_weight_g: number;
+  load_after_g: number;
+  entry_time_saved_min: number;
+  order_ids: string[];
+  parcels: RiderStopParcel[];
+}
+
+export interface RiderAssignment {
+  rider_id: string;
+  departure_ist: string;
+  return_ist: string;
+  distance_km: number;
+  driving_min: number;
+  return_min: number;
+  wait_min: number;
+  service_min: number;
+  paid_min: number;
+  pre_idle_min: number;
+  post_idle_min: number;
+  peak_load_g: number;
+  capacity_g: number;
+  is_feasible: boolean;
+  violations: string[];
+  stops: RiderStop[];
+}
+
+export interface RiderAssignmentsResponse {
+  batch_id: string;
+  plan_name: string;
+  plan_label: string;
+  is_complete: boolean;
+  is_feasible: boolean;
+  status_note: string;
+  unassigned: Array<{
+    order_id: string;
+    entrance_id: string;
+    reason_code: string;
+    detail: string;
+  }>;
+  riders: RiderAssignment[];
+}
+
+export interface ConsolidationResponse {
+  plan_name: string;
+  original_parcel_count: number;
+  assigned_parcel_count: number;
+  resulting_visits: number;
+  shared_visit_count: number;
+  total_entry_saved_min: number;
+  groups: Array<{
+    visit_id: string;
+    entrance_id: string;
+    rider_id: string;
+    scheduled_ist: string;
+    parcel_count: number;
+    is_shared: boolean;
+    order_ids: string[];
+    total_weight_g: number;
+    capacity_utilization_pct: number;
+    service_min: number;
+    separate_service_min: number;
+    entry_time_saved_min: number;
+    shared_window_ist: string;
+    latest_start_ist: string;
+    parcels: Array<{
+      order_id: string;
+      weight_g: number;
+      payment: string;
+      address_type: string;
+      promised_window_ist: string;
+      confirmed_window_ist: string | null;
+    }>;
+  }>;
+  rejected_merges: Array<{
+    order_id: string;
+    entrance_id: string;
+    candidate_visit_id: string;
+    reason_code: string;
+    detail: string;
+  }>;
+}
+
+export interface RiskPredictionsResponse {
+  model_available: boolean;
+  model_version: string;
+  review_threshold: number;
+  high_risk_count: number;
+  expected_failures: number;
+  distribution: Array<{ band: string; count: number }>;
+  parcel_scores: Array<{
+    order_id: string;
+    entrance_id: string;
+    rider_id: string;
+    eta_ist: string;
+    slot: string;
+    failure_prob: number;
+    high_risk: boolean;
+    slot_probs: Record<string, number>;
+    top_factors: string[];
+    payment: string;
+    address_type: string;
+    preferred_slot: string;
+    promised_window_ist: string;
+    confirmed: boolean;
+  }>;
+  review_queue: Array<{
+    order_id: string;
+    entrance_id: string;
+    rider_id: string;
+    visit_id: string;
+    current_eta_ist: string;
+    current_slot: string;
+    current_prob: number;
+    suggested_slot: string | null;
+    suggested_window_ist: string;
+    suggested_prob: number;
+    avoidable_retry_rs: number;
+    estimated_route_delta_rs: number | null;
+    fit_status: string;
+    fit_reason: string;
+    top_factors: string[];
+    confirmed: boolean;
+  }>;
+}
+
+export interface PlanComparisonRow {
+  plan_key: string;
+  label: string;
+  is_complete: boolean;
+  is_feasible: boolean;
+  assigned_count: number;
+  original_count: number;
+  on_time_count: number;
+  visits: number;
+  total_km: number;
+  driving_min: number;
+  wait_min: number;
+  service_min: number;
+  total_paid_minutes: number;
+  pre_idle_min: number;
+  post_idle_min: number;
+  expected_failures: number;
+  contact_count: number;
+  travel_rs: number;
+  labour_rs: number;
+  retry_rs: number;
+  contact_rs: number;
+  expected_total_rs: number;
+  delta_vs_primary_rs: number | null;
+  km_saved_vs_primary: number | null;
+  runtime_ms: number;
+  status_note: string;
+}
+
+export interface SavingsComparisonPayload {
+  suppressed: boolean;
+  suppression_reason: string;
+  estimated_saving_total_rs: number | null;
+  estimated_saving_per_order_rs: number | null;
+  saving_percent: number | null;
+  step_deltas: Array<{
+    step: string;
+    from_plan: string;
+    to_plan: string;
+    travel_saving_rs: number;
+    labour_saving_rs: number;
+    retry_saving_rs: number;
+    contact_saving_rs: number;
+    total_saving_rs: number;
+    km_change: number;
+    minutes_change: number;
+    expected_failures_change: number;
+  }>;
+}
+
+export interface PlansCompareResponse {
+  batch_id: string;
+  snapshot_id: string;
+  snapshot_version: number;
+  stale_plans: boolean;
+  payment_model: PaymentModel;
+  risk_available: boolean;
+  primary_baseline: string;
+  headline_savings_primary: SavingsComparisonPayload;
+  headline_savings_vs_a: SavingsComparisonPayload;
+  plans: PlanComparisonRow[];
+}
+
+export interface CostBreakdownResponse {
+  plan_name: string;
+  payment_model: PaymentModel;
+  breakdown: Record<string, unknown>;
+  reconciliation: Record<string, number>;
+  ledger: Array<{
+    order_id: string;
+    rider_id: string;
+    visit_id: string;
+    allocated_travel_rs: number;
+    allocated_labour_rs: number;
+    expected_retry_rs: number;
+    contact_rs: number;
+    allocated_total_rs: number;
+    failure_prob: number;
+    eta_ist: string;
+    allocation_note: string;
+  }>;
+}
+
+export interface JobStatus {
+  job_id: string;
+  batch_id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  progress_pct: number;
+  stage: string;
+  snapshot_id: string | null;
+  version_num: number | null;
+  error: string | null;
+  created_at_ist: string;
+  deduplicated: boolean;
+}
+
+export interface SnapshotsResponse {
+  batch_id: string;
+  active_snapshot_id: string;
+  snapshots: Array<{
+    snapshot_id: string;
+    version_num: number;
+    trigger_reason: string;
+    contact_count: number;
+    created_at_ist: string;
+  }>;
+}
+
+export interface BenchmarksResponse {
+  active_scenario_batch_id: string;
+  active_model_version: string;
+  active_prevalence_meta: Record<string, number>;
+  model_evaluations: Array<{
+    split: string;
+    date_range: string;
+    sample_size: number;
+    failure_prevalence: number;
+    precision: number | null;
+    recall: number | null;
+    average_precision: number | null;
+    brier_score: number | null;
+    baseline_brier_score: number | null;
+    brier_improvement_pct: number | null;
+    undefined_notes: string[];
+    risk_band_table: Array<{
+      risk_band: string;
+      count: number;
+      mean_predicted: number | null;
+      observed_rate: number | null;
+      baseline_rate: number;
+    }>;
+  }>;
+  bench_30_seed: Array<Record<string, string | number>>;
+  scalability: Array<Record<string, string | number>>;
+  sensitivity: Array<Record<string, string | number>>;
+  prevalence_scenarios: Array<Record<string, string | number>>;
+  assumptions_and_limitations: string[];
+}
+
+export interface RiderOutcomesResponse {
+  batch_id: string;
+  actuals: {
+    total_orders: number;
+    completed_orders: number;
+    outstanding_orders: number;
+    failed_first_attempts: number;
+    retry_attempts_recorded: number;
+    permanently_failed: number;
+    is_closed_batch: boolean;
+    observed_retry_cost_rs: number;
+    planned_route_travel_labour_rs: number;
+    observed_total_rs: number;
+    actual_cost_per_completed_order_rs: number;
+    note: string;
+  };
+  attempts: DeliveryAttempt[];
+}
+
+export interface LiveRiderTelemetry {
+  rider_id: string;
+  available: boolean;
+  status: string;
+  lat: number;
+  lon: number;
+  heading_deg: number;
+  assigned_orders: string[];
+  completed_orders: string[];
+  failed_orders: string[];
+  pending_orders: string[];
+  remaining_capacity_g: number;
+  capacity_g: number;
+  remaining_distance_km: number;
+  incurred_distance_km: number;
+  total_distance_km: number;
+  next_destination: string;
+  next_eta_ist: string;
+  expected_return_ist: string;
+  operating_cost_rs: number;
+  transfer_cost_rs: number;
+  completed_segments: [number, number][][];
+  remaining_segments: [number, number][][];
+  carried_cancelled_orders: string[];
+}
+
+export interface LiveStopMarker {
+  rider_id: string;
+  sequence: number;
+  visit_id: string;
+  entrance_id: string;
+  lat: number;
+  lon: number;
+  order_ids: string[];
+  eta_ist: string;
+  service_end_ist: string;
+  marker_state: "completed" | "failed" | "cancelled" | "high_risk" | "pending";
+  max_risk: number;
+  delayed: boolean;
+  weight_g: number;
+}
+
+export interface ScenarioCostSummary {
+  distance_km: number;
+  rider_min: number;
+  travel_rs: number;
+  labour_rs: number;
+  expected_failures: number;
+  expected_retry_rs: number;
+  transfer_cost_rs: number;
+  contact_cost_rs: number;
+  total_cost_rs: number;
+  delayed_deliveries: number;
+  unassigned_orders: number;
+  assigned_orders: number;
+  cost_per_order_rs: number;
+}
+
+export interface DecisionExplanation {
+  decision_id: string;
+  sim_time_ist: string;
+  triggering_event: string;
+  affected_entity: string;
+  previous_assignment: string;
+  new_assignment: string;
+  previous_eta_ist: string;
+  updated_eta_ist: string;
+  previous_failure_prob: number;
+  updated_failure_prob: number;
+  additional_distance_km: number;
+  additional_operating_cost_rs: number;
+  expected_retry_cost_avoided_rs: number;
+  net_expected_benefit_rs: number;
+  constraints_considered: string[];
+  reassigned_count: number;
+  recommended: boolean;
+  reason: string;
+}
+
+export interface PendingProposal {
+  proposal_id: string;
+  status: string;
+  created_at_ist: string;
+  trigger_event: string;
+  affected_target: string;
+  scenario_a: ScenarioCostSummary;
+  scenario_b: ScenarioCostSummary;
+  scenario_c: ScenarioCostSummary;
+  cost_analysis: {
+    disruption_impact_rs: number;
+    estimated_loss_avoided_rs: number;
+    residual_disruption_cost_rs: number;
+    additional_distance_km_vs_a: number;
+    additional_rider_min_vs_a: number;
+    coverage_differs: boolean;
+    savings_suppressed: boolean;
+    suppression_reason: string;
+  };
+  operational_exception: {
+    severity: string;
+    unassigned_count: number;
+    reasons: Array<{ order_id: string; entrance_id: string; reason_code: string; detail: string }>;
+    recommended_action: string;
+  } | null;
+  service_recovery?: ServiceRecoveryMetrics;
+  reassigned_orders: string[];
+  explanation: DecisionExplanation;
+  handover_orders: string[];
+}
+
+export interface SimTimelineEvent {
+  event_id: string;
+  seq_num: number;
+  event_type: string;
+  sim_time_s: number;
+  sim_time_ist: string;
+  wall_time_ist: string;
+  title: string;
+  summary: string;
+  details: Record<string, unknown>;
+}
+
+export interface SimulationStateResponse {
+  sim_id: string;
+  batch_id: string;
+  status: "idle" | "running" | "paused" | "completed";
+  speed: 1 | 2 | 5 | 10 | 60;
+  sim_time_s: number;
+  sim_time_ist: string;
+  payment_model: PaymentModel;
+  routing_provider: RoutingProvider;
+  routing_mode: RoutingMode;
+  matrix_source: string;
+  fallback_used: boolean;
+  depot: { depot_id: string; depot_name: string; lat: number; lon: number };
+  metrics: {
+    total_orders: number;
+    pending_parcels: number;
+    completed_deliveries: number;
+    failed_deliveries: number;
+    cancelled_orders: number;
+    unassigned_orders: number;
+    delayed_deliveries: number;
+    active_riders: number;
+    total_riders: number;
+    incurred_operating_cost_rs: number;
+    projected_operating_cost_rs: number;
+    transfer_cost_rs: number;
+    incurred_retry_rs: number;
+    contact_cost_rs: number;
+  };
+  riders: LiveRiderTelemetry[];
+  stop_markers: LiveStopMarker[];
+  active_disruptions: {
+    traffic_multipliers: Array<Record<string, unknown>>;
+    road_closures: Array<Record<string, unknown>>;
+    broken_riders: string[];
+  };
+  pending_proposal: PendingProposal | null;
+  can_restore_previous: boolean;
+  timeline: SimTimelineEvent[];
+  customer_requests: Array<{
+    request_id: string;
+    order_id: string;
+    action: string;
+    summary: string;
+    sim_time_ist: string;
+    created_at_ist: string;
+    has_proposal: boolean;
+  }>;
+  demo_mode_step: number;
+  attribution: string;
+}
+
+export interface CustomerPortalView {
+  token: string;
+  order_id: string;
+  customer_alias: string;
+  entrance_id: string;
+  weight_g: number;
+  payment: string;
+  delivery_status: string;
+  promised_window_ist: string;
+  confirmed_window_ist: string | null;
+  eta_window_ist: string;
+  exact_eta_ist: string;
+  availability_confirmed: boolean;
+  landmark_note: string;
+  security_desk_authorized: boolean;
+  feasible_slots: Array<{
+    slot: string;
+    label: string;
+    start_ist: string;
+    end_ist: string;
+    estimated_success_pct: number;
+  }>;
+  notifications: Array<{
+    id: string;
+    channel: string;
+    timestamp_ist: string;
+    message: string;
+  }>;
+  simulated_notice: string;
+}
+
+export interface DemoModeStatus {
+  current_step: number;
+  total_steps: number;
+  scenario_selection_note: string;
+  steps: Array<{
+    step: number;
+    id: string;
+    title: string;
+    description: string;
+  }>;
+}
+
+export interface ServiceRecoveryMetrics {
+  original_outstanding_orders: number;
+  unassigned_before_recovery: number;
+  rescued_orders: number;
+  remaining_unassigned_orders: number;
+  recovery_pct: number;
+  unresolved_future_cost_rs: number;
+  immediate_cost_b_rs: number;
+  immediate_cost_c_rs: number;
+  additional_recovery_expenditure_rs: number;
+  additional_cost_per_rescued_parcel_rs: number | null;
+  estimated_future_retry_expenditure_b_rs: number;
+  estimated_future_retry_expenditure_c_rs: number;
+  projected_total_with_future_b_rs: number;
+  projected_total_with_future_c_rs: number;
+  additional_handover_expenditure_rs: number;
+  lower_coverage_plan_suppressed: boolean;
+  policy_note: string;
+}
+
+export interface DataQualityReport {
+  filename: string;
+  data_origin: string;
+  planning_date: string;
+  row_count: number;
+  unique_entrances: number;
+  avg_parcels_per_entrance: number;
+  cod_share_pct: number;
+  address_incomplete_pct: number;
+  cold_start_pct: number;
+  unknown_preferred_slot_pct: number;
+  weight_min_g: number;
+  weight_max_g: number;
+  window_span_ist: string;
+  warnings: string[];
+}
+
+export interface BusinessRoiCaseMetrics {
+  adoption_pct: number;
+  realization_factor: number;
+  effective_saving_per_order_rs: number;
+  daily_savings_rs: number;
+  monthly_savings_rs: number;
+  annual_gross_savings_rs: number;
+  annual_subscription_cost_rs: number;
+  implementation_cost_rs: number;
+  net_annual_benefit_rs: number;
+  first_year_net_benefit_rs: number;
+  break_even_subscription_rs: number;
+  payback_months: number | null;
+  payback_note: string;
+  roi_pct: number | null;
+  roi_note: string;
+  negative_or_zero_warning: boolean;
+}
+
+export interface EnvironmentalReport {
+  enabled: boolean;
+  reason?: string;
+  vehicle_category?: string;
+  factor_source?: string;
+  publication_date?: string;
+  unit?: string;
+  daily_baseline_km: number;
+  daily_optimised_km: number;
+  daily_distance_delta_km: number;
+  distance_increased: boolean;
+  tailpipe_tank_to_wheel?: {
+    factor_kg_per_km: number | null;
+    daily_baseline_kg: number | null;
+    daily_optimised_kg: number | null;
+    daily_delta_kg: number | null;
+    annual_delta_kg: number | null;
+    emissions_increased: boolean;
+  };
+  total_energy_well_to_wheel?: {
+    factor_kg_per_km: number | null;
+    daily_baseline_kg: number | null;
+    daily_optimised_kg: number | null;
+    daily_delta_kg: number | null;
+    annual_delta_kg: number | null;
+    emissions_increased: boolean;
+  };
+}
+
+export interface BusinessRoiResponse {
+  source_mode: "current_scenario" | "historical_benchmark" | "custom";
+  scenario_preset: "conservative" | "central" | "optimistic";
+  is_synthetic_projection: boolean;
+  disclaimer: string;
+  selected: BusinessRoiCaseMetrics;
+  scenarios: {
+    conservative: BusinessRoiCaseMetrics;
+    central: BusinessRoiCaseMetrics;
+    optimistic: BusinessRoiCaseMetrics;
+  };
+  assumptions: Array<{ parameter: string; value: string; origin: string }>;
+  environmental: EnvironmentalReport;
+}
+
+export type GeoLayerType =
+  | "none"
+  | "order_density"
+  | "predicted_risk"
+  | "observed_failures"
+  | "consolidation"
+  | "reattempts"
+  | "cost_density";
+
+export interface GeoAnalyticsNode {
+  entrance_id: string;
+  sector: string;
+  lat: number;
+  lon: number;
+  rider_ids: string[];
+  order_count: number;
+  avg_predicted_risk: number;
+  predicted_sample_sufficient: boolean;
+  observed_attempts: number;
+  observed_failed: number;
+  observed_failure_rate: number | null;
+  observed_sample_sufficient: boolean;
+  reattempt_count: number;
+  consolidation_saved_min: number;
+  total_cost_rs: number;
+}
+
+export interface GeoAnalyticsResponse {
+  planning_date: string;
+  data_origin: string;
+  rider_filter: string;
+  min_sample_size: number;
+  nodes: GeoAnalyticsNode[];
+  sectors: Array<{
+    sector: string;
+    entrances: number;
+    orders: number;
+    avg_predicted_risk: number;
+    observed_attempts: number;
+    observed_failed: number;
+    observed_failure_rate: number | null;
+    observed_sample_sufficient: boolean;
+    reattempt_count: number;
+    consolidation_saved_min: number;
+    total_cost_rs: number;
+  }>;
+  note: string;
+}

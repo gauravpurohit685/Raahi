@@ -1,0 +1,3 @@
+rider_id,shift_start_ist,shift_end_ist,capacity_g,vehicle_category,payment_model,active_rate_per_min_rs,fixed_shift_pay_rs,depot_id
+R1,09:00,18:00,15000,two_wheeler_ice,active_route,2.0,1080.0,HUB_HSR
+R2,09:00,18:00,15000,two_wheeler_ev,fixed_shift,0.0,1080.0,HUB_HSR

@@ -1,0 +1,70 @@
+# Raahi · Real-World Anonymised Dataset Readiness Guide
+
+Raahi currently ships with deterministic synthetic data (`seed=42`, Bengaluru HSR Hub) for offline prototyping and verification. **Synthetic data is never labeled as real-world data.** To operate Raahi on anonymised operational logistics data, prepare CSV files conforming strictly to the schemas below.
+
+Downloadable templates are located in `data/templates/` and via `/api/v1/templates/{orders|historical_attempts|riders|delivery_outcomes}`:
+- [orders_template.csv](data/templates/orders_template.csv)
+- [historical_attempts_template.csv](data/templates/historical_attempts_template.csv)
+- [riders_template.csv](data/templates/riders_template.csv)
+- [delivery_outcomes_template.csv](data/templates/delivery_outcomes_template.csv)
+
+---
+
+## 1. Daily Dispatch Orders (`orders_template.csv`)
+
+### Required Fields & Validation Rules
+| Field | Type | Validation Rules & Missing-Data Handling |
+|---|---|---|
+| `order_id` | string | Unique non-empty pseudonymised ID per batch (`ORD_ANON_001`). Duplicate IDs rejected. Never store customer phone/email/name here. |
+| `date` | `YYYY-MM-DD` | Valid ISO date. Mixed dates within one single-day planning batch are rejected. |
+| `entrance_id` | string | Anonymised physical gate/building ID (`ENT_BLR_017`). Parcels sharing `entrance_id` MUST have matching WGS84 coordinates within `1e-6` deg (~0.1 m); mismatches fail validation so incompatible drops cannot consolidate. |
+| `lat`, `lon` | float | Valid WGS84 latitude `[-90, 90]` and longitude `[-180, 180]`. Missing values rejected. |
+| `weight_g` | integer | Strict positive integer grams (`> 0`). Zero/negative weights rejected. |
+| `window_start`, `window_end` | `HH:MM` (IST) | Same-day IST window (`00:00–23:59`) with `window_end > window_start` and duration `>=` minimum single-parcel service (`5 min`). |
+| `payment` | enum | Exact case-sensitive `COD` or `prepaid`. |
+| `address_type` | enum | Exact lowercase `home` or `office`. |
+| `address_complete` | `0` or `1` | Binary address completeness flag (`1` complete pin/flat, `0` missing/ambiguous). |
+| `prior_attempts` | integer | Non-negative integer (`>= 0`) of historical customer attempts before planning date (set `0` for new/cold-start customers). |
+| `prior_failures` | integer | Non-negative integer satisfying `0 <= prior_failures <= prior_attempts`. |
+| `preferred_slot` | enum | `morning`, `afternoon`, `evening`, or `unknown` (missing preferences should map to `unknown`, never silently imputed as a match). |
+
+### Post-Upload Data Quality Report
+Every uploaded CSV triggers an automatic quality summary (`POST /api/v1/orders/upload`) checking:
+- Explicit origin badge: `"User-Uploaded CSV (Real-World / External Intake — Not Synthetic Seed-42)"`
+- Row count, unique entrances, average consolidation density (`parcels / entrance`)
+- COD share %, incomplete address %, cold-start (`prior_attempts = 0`) %, unknown preference %
+- Weight range (`g`) and active IST window span, surfacing warnings when cold-start or missing metadata rates are high.
+
+---
+
+## 2. Historical Attempts (`historical_attempts_template.csv`)
+
+Used by `train_risk_model()` (`raahi/risk.py`) for first-attempt failure risk modeling.
+
+| Field | Required | Type / Rule |
+|---|---|---|
+| `date` | Yes | `YYYY-MM-DD` attempt date (or `attempt_timestamp` prefix). Enables strict **chronological whole-date splits**: earliest `60%` train, next `15%` validation, final `15%` untouched test — preventing future outcome leakage. |
+| `proposed_slot` | Yes | `morning` (`<12:00`), `afternoon` (`12:00–15:59`), or `evening` (`>=16:00`). |
+| `weekday` | Yes | English weekday string (`Monday`..`Sunday`). |
+| `address_type`, `payment`, `preferred_slot` | Yes | Categorical strings; missing values are handled via explicit `unknown` / `SimpleImputer(strategy="most_frequent")` fit **only** on the training split. |
+| `prior_attempts`, `prior_failures`, `address_complete` | Yes | Pre-dispatch numeric features computed **strictly prior to dispatch** (`cold_start = (prior_attempts <= 0)`, `smoothed_failure_rate = (prior_failures + 2 * train_prior) / (prior_attempts + 2)`). |
+| `outcome_status` | Optional (Recommended) | Must equal `completed` to enter training/evaluation; `cancelled_before_dispatch` and unknown outcomes are automatically excluded. |
+| `failed_first_attempt` | Yes (for `completed`) | `1` if first handover attempt failed, `0` if delivered on attempt 1. Never populate from subsequent retries. |
+
+---
+
+## 3. Fleet & Riders (`riders_template.csv`)
+
+Optional fleet manifest template for onboarding real hub rosters (`rider_id`, shift bounds `HH:MM` IST, vehicle capacity `capacity_g`, `vehicle_category`, `payment_model` = `active_route | fixed_shift`, rates in INR, and assigned `depot_id`). Pseudonymise rider names (`R1`, `R2`, ...) before importing.
+
+---
+
+## 4. Realised Delivery Outcomes (`delivery_outcomes_template.csv`)
+
+Persisted transactional handover log (`delivery_attempts` SQLite table). Records `attempt_number` (`1` or `2` max 1 retry per failed first attempt), `status` (`delivered` or `failed`), `failure_reason` (required when `failed`), and `recorded_at_ist`. Realised outcomes drive **Geographical Analytics Observed Layers** (with minimum sample-size guard `n >= 3`) and **Actual Batch Metrics** independently of ML model forecasts.
+
+---
+
+## 5. Privacy & Formula Safety Standards
+- **Zero PII Policy:** Do not include customer names, phone numbers, email addresses, Aadhaar/ID numbers, or verbatim street flat strings in `order_id` or `entrance_id`; hash or map IDs via an external lookup before CSV export.
+- **Spreadsheet Formula Injection Protection:** All Raahi CSV exports escape cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r`.

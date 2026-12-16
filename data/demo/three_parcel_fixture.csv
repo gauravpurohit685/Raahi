@@ -1,0 +1,4 @@
+order_id,date,entrance_id,lat,lon,weight_g,window_start,window_end,payment,address_type,address_complete,prior_attempts,prior_failures,preferred_slot
+A101,2026-12-15,E17,12.9121,77.6446,800,14:00,18:00,COD,home,1,4,2,evening
+A102,2026-12-15,E17,12.9121,77.6446,600,15:00,18:00,prepaid,home,1,2,0,afternoon
+A103,2026-12-15,E17,12.9121,77.6446,900,16:00,17:00,prepaid,home,1,0,0,evening

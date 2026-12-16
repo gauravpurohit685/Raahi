@@ -1,0 +1,2 @@
+order_id,date,entrance_id,lat,lon,weight_g,window_start,window_end,payment,address_type,address_complete,prior_attempts,prior_failures,preferred_slot
+M301,2026-12-15,E17,12.9121,77.6446,800,22:00,02:00,COD,home,1,1,0,evening

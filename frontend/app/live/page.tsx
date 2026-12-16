@@ -1,0 +1,1059 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import Link from "next/link";
+import {
+  Play,
+  Pause,
+  RotateCcw,
+  StepForward,
+  AlertTriangle,
+  CheckCircle2,
+  XCircle,
+  Clock,
+  Truck,
+  Sparkles,
+  ExternalLink,
+  Undo2,
+  ShieldAlert,
+} from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  useCustomerTokens,
+  useDemoMode,
+  useInvalidateAllRaahi,
+  useSimState,
+} from "@/hooks/useRaahi";
+import { api, ApiError } from "@/lib/api";
+import { formatInr, getRiderColor } from "@/lib/utils";
+import type { SimulationStateResponse } from "@/types/raahi";
+import { RouteMap } from "@/components/RouteMap";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  KpiCard,
+} from "@/components/ui/primitives";
+
+type DisruptionType =
+  | "customer_unavailable"
+  | "traffic_congestion"
+  | "rider_breakdown"
+  | "road_closure"
+  | "urgent_order"
+  | "order_cancellation"
+  | "failed_delivery";
+
+const SPEEDS: Array<1 | 2 | 5 | 10 | 60> = [1, 2, 5, 10, 60];
+
+export default function LiveOperationsPage() {
+  const qc = useQueryClient();
+  const invalidate = useInvalidateAllRaahi();
+  const { data: sim, isLoading } = useSimState(true);
+  const { data: demoMode } = useDemoMode();
+  const { data: custTokens } = useCustomerTokens();
+
+  const [busy, setBusy] = useState(false);
+  const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [selectedRider, setSelectedRider] = useState<string>("all");
+  const [showDemoPanel, setShowDemoPanel] = useState<boolean>(false);
+
+  // Disruption Form State
+  const [disruptionType, setDisruptionType] = useState<DisruptionType>("rider_breakdown");
+  const [targetOrderId, setTargetOrderId] = useState<string>("A108");
+  const [newStartIst, setNewStartIst] = useState<string>("16:30");
+  const [newEndIst, setNewEndIst] = useState<string>("18:00");
+  const [trafficArea, setTrafficArea] = useState<string>("HSR");
+  const [trafficMult, setTrafficMult] = useState<string>("1.8");
+  const [trafficDurMin, setTrafficDurMin] = useState<string>("45");
+  const [breakdownRider, setBreakdownRider] = useState<string>("R2");
+  const [closureFrom, setClosureFrom] = useState<string>("HUB_HSR");
+  const [closureTo, setClosureTo] = useState<string>("E01");
+  const [urgOrderId, setUrgOrderId] = useState<string>("URG901");
+  const [urgEntranceId, setUrgEntranceId] = useState<string>("E_URG901");
+  const [urgLat, setUrgLat] = useState<string>("12.9155");
+  const [urgLon, setUrgLon] = useState<string>("77.6412");
+  const [urgWeightG, setUrgWeightG] = useState<string>("950");
+  const [urgWinStart, setUrgWinStart] = useState<string>("14:00");
+  const [urgWinEnd, setUrgWinEnd] = useState<string>("17:30");
+  const [urgPayment, setUrgPayment] = useState<"COD" | "prepaid">("COD");
+  const [failReason, setFailReason] = useState<string>("Customer not available");
+  const [unresolvedFutureCost, setUnresolvedFutureCost] = useState<string>("60");
+
+  // Authoritative SSE stream when simulation is running (auto-fallback to controlled TanStack polling cleanly)
+  useEffect(() => {
+    if (sim?.status !== "running" || typeof EventSource === "undefined") return;
+    const es = new EventSource(api.simStreamUrl(700));
+    es.onmessage = (ev) => {
+      try {
+        const parsed = JSON.parse(ev.data) as SimulationStateResponse;
+        qc.setQueryData(["simState"], parsed);
+      } catch {
+        // Ignore malformed SSE chunk
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, [sim?.status, qc]);
+
+  const applySimResponse = (nextSim: SimulationStateResponse) => {
+    qc.setQueryData(["simState"], nextSim);
+  };
+
+  const runControl = async (
+    action: "start" | "pause" | "resume" | "reset" | "next_event" | "set_speed",
+    speed?: 1 | 2 | 5 | 10 | 60
+  ) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await api.simControl({ action, speed });
+      applySimResponse(res);
+      await qc.invalidateQueries({ queryKey: ["demoMode"] });
+    } catch (err) {
+      setBanner({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : "Simulation control failed.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTriggerDisruption = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setBanner(null);
+    try {
+      let params: Record<string, unknown> = {};
+      if (disruptionType === "customer_unavailable") {
+        params = { order_id: targetOrderId, new_start_ist: newStartIst, new_end_ist: newEndIst };
+      } else if (disruptionType === "traffic_congestion") {
+        params = {
+          area: trafficArea,
+          multiplier: Number(trafficMult),
+          duration_min: Number(trafficDurMin),
+        };
+      } else if (disruptionType === "rider_breakdown") {
+        params = { rider_id: breakdownRider };
+      } else if (disruptionType === "road_closure") {
+        params = { from_loc: closureFrom, to_loc: closureTo, bidirectional: true };
+      } else if (disruptionType === "urgent_order") {
+        params = {
+          order_id: urgOrderId,
+          entrance_id: urgEntranceId,
+          lat: Number(urgLat),
+          lon: Number(urgLon),
+          weight_g: Number(urgWeightG),
+          window_start_ist: urgWinStart,
+          window_end_ist: urgWinEnd,
+          payment: urgPayment,
+        };
+      } else if (disruptionType === "order_cancellation") {
+        params = { order_id: targetOrderId };
+      } else if (disruptionType === "failed_delivery") {
+        params = {
+          order_id: targetOrderId,
+          failure_reason: failReason,
+          evaluate_same_day_reattempt: true,
+        };
+      }
+
+      const res = await api.triggerDisruption({ event_type: disruptionType, params });
+      applySimResponse(res.simulation);
+      setBanner({ kind: "ok", text: res.message });
+    } catch (err) {
+      setBanner({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : "Failed to apply disruption.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleProposalAction = async (mode: "accept" | "reject" | "restore") => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      if (mode === "accept" && sim?.pending_proposal) {
+        const r = await api.acceptProposal(sim.pending_proposal.proposal_id);
+        applySimResponse(r.simulation);
+        setBanner({ kind: "ok", text: `Accepted dynamic reoptimisation ${r.proposal_id}.` });
+      } else if (mode === "reject" && sim?.pending_proposal) {
+        const r = await api.rejectProposal(sim.pending_proposal.proposal_id);
+        applySimResponse(r.simulation);
+        setBanner({ kind: "ok", text: `Rejected proposal ${r.proposal_id}; continuing existing plan.` });
+      } else if (mode === "restore") {
+        const r = await api.restoreDisruptionPlan();
+        applySimResponse(r.simulation);
+        setBanner({ kind: "ok", text: `Restored plan snapshot ${r.restored_tag} (completed deliveries preserved).` });
+      }
+      await invalidate();
+    } catch (err) {
+      setBanner({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : "Action failed.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDemoStep = async (stepNum: number) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await api.demoModeStep(stepNum);
+      applySimResponse(res.simulation);
+      qc.setQueryData(["demoMode"], res.demo_mode);
+      setBanner({ kind: "ok", text: `Demo Step ${res.step_executed}: ${res.note}` });
+      await invalidate();
+    } catch (err) {
+      setBanner({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : "Demo step failed.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDemoReset = async () => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await api.demoModeReset();
+      applySimResponse(res.simulation);
+      qc.setQueryData(["demoMode"], res.demo_mode);
+      setBanner({ kind: "ok", text: "Demo Mode reset to clean Seed-42 Bengaluru initial state." });
+      await invalidate();
+    } catch (err) {
+      setBanner({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : "Demo reset failed.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pendingOrderOptions = (custTokens?.tokens ?? []).filter((t) => t.status === "pending");
+  const prop = sim?.pending_proposal ?? null;
+  const latestDecision =
+    prop?.explanation ??
+    (sim?.timeline.find((ev) => ev.details && "explanation" in ev.details)?.details
+      ?.explanation as SimulationStateResponse["pending_proposal"] extends infer T
+      ? T extends { explanation: infer E }
+        ? E
+        : never
+      : never) ??
+    null;
+
+  if (isLoading && !sim) {
+    return <div className="text-sm text-slate-600 p-6">Loading authoritative simulation state...</div>;
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Header & Clock Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-semibold text-slate-900">Live Operations &amp; Simulation</h1>
+            <Badge variant={sim?.status === "running" ? "teal" : sim?.status === "completed" ? "neutral" : "amber"}>
+              <Clock className="h-3 w-3" /> {sim?.sim_time_ist ?? "09:55"} IST · {sim?.status?.toUpperCase() ?? "IDLE"}
+            </Badge>
+            <Badge variant="neutral">ID: {sim?.sim_id ?? "—"}</Badge>
+          </div>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Backend-authoritative simulation clock, smooth route-geometry interpolation, 7 live disruptions, and rolling-horizon rescue.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(sim?.status === "idle" || sim?.status === "completed") && (
+            <Button size="sm" variant="primary" onClick={() => runControl("start")} disabled={busy}>
+              <Play className="h-3.5 w-3.5" /> Start
+            </Button>
+          )}
+          {sim?.status === "running" && (
+            <Button size="sm" variant="secondary" onClick={() => runControl("pause")} disabled={busy}>
+              <Pause className="h-3.5 w-3.5" /> Pause
+            </Button>
+          )}
+          {sim?.status === "paused" && (
+            <Button size="sm" variant="primary" onClick={() => runControl("resume")} disabled={busy}>
+              <Play className="h-3.5 w-3.5" /> Resume
+            </Button>
+          )}
+          <Button size="sm" variant="outline" onClick={() => runControl("next_event")} disabled={busy}>
+            <StepForward className="h-3.5 w-3.5" /> Next Event
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => runControl("reset")} disabled={busy}>
+            <RotateCcw className="h-3.5 w-3.5" /> Reset
+          </Button>
+          <div className="inline-flex rounded-md border border-slate-300 bg-white overflow-hidden">
+            {SPEEDS.map((sp) => (
+              <button
+                key={sp}
+                type="button"
+                onClick={() => runControl("set_speed", sp)}
+                disabled={busy}
+                className={`px-2 py-1.5 text-xs font-medium cursor-pointer border-r last:border-r-0 border-slate-200 ${
+                  sim?.speed === sp
+                    ? "bg-[#0B1F3A] text-white"
+                    : "text-slate-700 hover:bg-slate-50"
+                }`}
+              >
+                {sp}x
+              </button>
+            ))}
+          </div>
+          <Button
+            size="sm"
+            variant={showDemoPanel ? "primary" : "outline"}
+            onClick={() => setShowDemoPanel((v) => !v)}
+          >
+            <Sparkles className="h-3.5 w-3.5" /> Demo Mode
+          </Button>
+        </div>
+      </div>
+
+      {banner && (
+        <div
+          className={`rounded-md border px-4 py-2.5 text-xs flex items-center justify-between gap-2 ${
+            banner.kind === "ok"
+              ? "border-teal-200 bg-teal-50 text-teal-900"
+              : "border-red-200 bg-red-50 text-red-900"
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button type="button" onClick={() => setBanner(null)} className="font-semibold">
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* 12-Step Interactive Hackathon Demo Mode */}
+      {showDemoPanel && demoMode && (
+        <Card className="border-teal-200 bg-teal-50/40">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 border-teal-200/70">
+            <div>
+              <CardTitle>Hackathon Demo Mode (12-Step Interactive Walkthrough)</CardTitle>
+              <p className="text-[11px] text-slate-600 mt-0.5">{demoMode.scenario_selection_note}</p>
+            </div>
+            <Button size="sm" variant="outline" onClick={handleDemoReset} disabled={busy}>
+              <RotateCcw className="h-3.5 w-3.5" /> Reset Demo State
+            </Button>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+            {demoMode.steps.map((s) => {
+              const done = demoMode.current_step >= s.step;
+              return (
+                <button
+                  key={s.step}
+                  type="button"
+                  onClick={() => handleDemoStep(s.step)}
+                  disabled={busy}
+                  className={`text-left rounded-md border p-2 text-xs transition-colors cursor-pointer ${
+                    demoMode.current_step === s.step
+                      ? "border-teal-600 bg-white shadow-xs ring-1 ring-teal-500"
+                      : done
+                      ? "border-teal-200 bg-teal-50/70 text-teal-900"
+                      : "border-slate-200 bg-white hover:bg-slate-50"
+                  }`}
+                >
+                  <div className="font-semibold text-slate-900">{s.title}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{s.description}</div>
+                </button>
+              );
+            })}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* KPI Metrics Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <KpiCard
+          label="Delivery Progress"
+          value={`${sim?.metrics.completed_deliveries ?? 0} / ${sim?.metrics.total_orders ?? 0}`}
+          sub={`${sim?.metrics.pending_parcels ?? 0} pending remaining`}
+          tone="teal"
+        />
+        <KpiCard
+          label="Active Riders"
+          value={`${sim?.metrics.active_riders ?? 0} / ${sim?.metrics.total_riders ?? 0}`}
+          sub={
+            sim?.active_disruptions.broken_riders.length
+              ? `Offline: ${sim.active_disruptions.broken_riders.join(", ")}`
+              : "All riders operational"
+          }
+          tone={sim?.active_disruptions.broken_riders.length ? "amber" : "default"}
+        />
+        <KpiCard
+          label="Failed Attempts"
+          value={`${sim?.metrics.failed_deliveries ?? 0}`}
+          sub={`Retry cost ₹${(sim?.metrics.incurred_retry_rs ?? 0).toFixed(0)}`}
+          tone={(sim?.metrics.failed_deliveries ?? 0) > 0 ? "amber" : "default"}
+        />
+        <KpiCard
+          label="Delayed Orders"
+          value={`${sim?.metrics.delayed_deliveries ?? 0}`}
+          sub={`${sim?.metrics.cancelled_orders ?? 0} cancelled · ${sim?.metrics.unassigned_orders ?? 0} unassigned`}
+          tone={(sim?.metrics.delayed_deliveries ?? 0) > 0 ? "amber" : "default"}
+        />
+        <KpiCard
+          label="Incurred Op. Cost"
+          value={formatInr(sim?.metrics.incurred_operating_cost_rs)}
+          sub={`Transfer ₹${(sim?.metrics.transfer_cost_rs ?? 0).toFixed(0)} · ${sim?.payment_model === "fixed_shift" ? "Fixed Shift" : "Active Route"}`}
+          tone="default"
+        />
+        <KpiCard
+          label="Projected Total"
+          value={formatInr(sim?.metrics.projected_operating_cost_rs)}
+          sub="Incurred + remaining expected"
+          tone="teal"
+        />
+      </div>
+
+      {/* Main Workspace: Live Animated Map + Disruption Control Centre */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        {/* Map + Active Rider Strip */}
+        <div className="xl:col-span-7 space-y-3">
+          <Card className="overflow-hidden">
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 py-2.5">
+              <div>
+                <CardTitle>Live Bengaluru Fleet Telemetry Map</CardTitle>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Click any moving rider pill (`R1`–`R4`) to inspect position, load capacity, next ETA, and operating cost.
+                </p>
+              </div>
+              <select
+                aria-label="Filter live rider"
+                value={selectedRider}
+                onChange={(e) => setSelectedRider(e.target.value)}
+                className="h-8 rounded-md border border-slate-300 bg-white px-2 text-xs"
+              >
+                <option value="all">All Riders</option>
+                {(sim?.riders ?? []).map((r) => (
+                  <option key={r.rider_id} value={r.rider_id}>
+                    {r.rider_id} ({r.status.replace(/_/g, " ")})
+                  </option>
+                ))}
+              </select>
+            </CardHeader>
+            <CardContent className="p-3">
+              <RouteMap
+                liveSim={sim}
+                selectedRider={selectedRider}
+                heightClass="h-[460px]"
+              />
+            </CardContent>
+          </Card>
+
+          {/* Compact Fleet Status Table */}
+          <Card>
+            <CardHeader className="py-2.5">
+              <CardTitle>Active Fleet Snapshot</CardTitle>
+            </CardHeader>
+            <CardContent className="p-0 overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2 text-left">Rider</th>
+                    <th className="px-3 py-2 text-left">Status</th>
+                    <th className="px-3 py-2 text-left">Next Destination</th>
+                    <th className="px-3 py-2 text-right">Done / Total</th>
+                    <th className="px-3 py-2 text-right">Rem. Cap</th>
+                    <th className="px-3 py-2 text-right">Rem. km</th>
+                    <th className="px-3 py-2 text-right">Op. Cost</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(sim?.riders ?? []).map((r) => (
+                    <tr key={r.rider_id} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-semibold flex items-center gap-1.5">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full inline-block"
+                          style={{ backgroundColor: r.available ? getRiderColor(r.rider_id) : "#DC2626" }}
+                        />
+                        {r.rider_id}
+                      </td>
+                      <td className="px-3 py-2">
+                        <Badge variant={!r.available ? "red" : r.status === "en_route" ? "teal" : "neutral"}>
+                          {r.status.replace(/_/g, " ")}
+                        </Badge>
+                      </td>
+                      <td className="px-3 py-2 text-slate-700">
+                        {r.next_destination} <span className="text-slate-400">({r.next_eta_ist})</span>
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums">
+                        {r.completed_orders.length} / {r.assigned_orders.length}
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums">
+                        {r.remaining_capacity_g.toLocaleString("en-IN")} g
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums">{r.remaining_distance_km}</td>
+                      <td className="px-3 py-2 text-right font-medium tabular-nums">
+                        {formatInr(r.operating_cost_rs)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* Right Column: Disruption Control Centre + Proposed Plan A/B/C Preview */}
+        <div className="xl:col-span-5 space-y-4">
+          <Card>
+            <CardHeader className="py-2.5">
+              <CardTitle className="flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 text-amber-600" /> Disruption Control Centre
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={handleTriggerDisruption} className="space-y-3 text-xs">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Disruption Event Type</label>
+                  <select
+                    aria-label="Disruption event type"
+                    value={disruptionType}
+                    onChange={(e) => setDisruptionType(e.target.value as DisruptionType)}
+                    className="w-full h-9 rounded-md border border-slate-300 bg-white px-2.5 text-sm"
+                  >
+                    <option value="rider_breakdown">1. Rider Breakdown (Physical Handover)</option>
+                    <option value="customer_unavailable">2. Customer Unavailable (Window Shift)</option>
+                    <option value="traffic_congestion">3. Traffic Congestion (Corridor Multiplier)</option>
+                    <option value="road_closure">4. Road Closure (Simulated Graph Exclusion)</option>
+                    <option value="urgent_order">5. Urgent Order Insertion</option>
+                    <option value="order_cancellation">6. Order Cancellation (Ballast Tracking)</option>
+                    <option value="failed_delivery">7. Failed Delivery Attempt</option>
+                  </select>
+                </div>
+
+                {(disruptionType === "customer_unavailable" ||
+                  disruptionType === "order_cancellation" ||
+                  disruptionType === "failed_delivery") && (
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Pending Order</label>
+                    <select
+                      aria-label="Target order"
+                      value={targetOrderId}
+                      onChange={(e) => setTargetOrderId(e.target.value)}
+                      className="w-full h-9 rounded-md border border-slate-300 bg-white px-2 text-xs"
+                    >
+                      {pendingOrderOptions.map((o) => (
+                        <option key={o.order_id} value={o.order_id}>
+                          {o.order_id} ({o.entrance_id})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {disruptionType === "customer_unavailable" && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">New Start (IST)</label>
+                      <input
+                        type="text"
+                        value={newStartIst}
+                        onChange={(e) => setNewStartIst(e.target.value)}
+                        className="w-full h-8 rounded-md border border-slate-300 px-2"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">New End (IST)</label>
+                      <input
+                        type="text"
+                        value={newEndIst}
+                        onChange={(e) => setNewEndIst(e.target.value)}
+                        className="w-full h-8 rounded-md border border-slate-300 px-2"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {disruptionType === "traffic_congestion" && (
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Corridor / Area</label>
+                      <select
+                        value={trafficArea}
+                        onChange={(e) => setTrafficArea(e.target.value)}
+                        className="w-full h-8 rounded-md border border-slate-300 bg-white px-2"
+                      >
+                        <option value="HSR">HSR Layout</option>
+                        <option value="Koramangala">Koramangala</option>
+                        <option value="BTM">BTM Layout</option>
+                        <option value="ALL">Entire Hub</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Multiplier (×)</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="1.1"
+                        max="4.0"
+                        value={trafficMult}
+                        onChange={(e) => setTrafficMult(e.target.value)}
+                        className="w-full h-8 rounded-md border border-slate-300 px-2"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Duration (min)</label>
+                      <input
+                        type="number"
+                        min="5"
+                        max="480"
+                        value={trafficDurMin}
+                        onChange={(e) => setTrafficDurMin(e.target.value)}
+                        className="w-full h-8 rounded-md border border-slate-300 px-2"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {disruptionType === "rider_breakdown" && (
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Rider to Mark Unavailable</label>
+                    <select
+                      aria-label="Breakdown rider"
+                      value={breakdownRider}
+                      onChange={(e) => setBreakdownRider(e.target.value)}
+                      className="w-full h-9 rounded-md border border-slate-300 bg-white px-2 text-xs"
+                    >
+                      {(sim?.riders ?? [])
+                        .filter((r) => r.available)
+                        .map((r) => (
+                          <option key={r.rider_id} value={r.rider_id}>
+                            {r.rider_id} ({r.pending_orders.length} pending parcel(s))
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
+
+                {disruptionType === "road_closure" && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">From Node</label>
+                      <input
+                        type="text"
+                        value={closureFrom}
+                        onChange={(e) => setClosureFrom(e.target.value)}
+                        className="w-full h-8 rounded-md border border-slate-300 px-2"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">To Node</label>
+                      <input
+                        type="text"
+                        value={closureTo}
+                        onChange={(e) => setClosureTo(e.target.value)}
+                        className="w-full h-8 rounded-md border border-slate-300 px-2"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {disruptionType === "urgent_order" && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={urgOrderId}
+                      onChange={(e) => setUrgOrderId(e.target.value)}
+                      placeholder="Order ID"
+                      className="h-8 rounded-md border border-slate-300 px-2"
+                    />
+                    <input
+                      type="text"
+                      value={urgEntranceId}
+                      onChange={(e) => setUrgEntranceId(e.target.value)}
+                      placeholder="Entrance ID"
+                      className="h-8 rounded-md border border-slate-300 px-2"
+                    />
+                    <input
+                      type="text"
+                      value={urgLat}
+                      onChange={(e) => setUrgLat(e.target.value)}
+                      placeholder="Lat"
+                      className="h-8 rounded-md border border-slate-300 px-2"
+                    />
+                    <input
+                      type="text"
+                      value={urgLon}
+                      onChange={(e) => setUrgLon(e.target.value)}
+                      placeholder="Lon"
+                      className="h-8 rounded-md border border-slate-300 px-2"
+                    />
+                    <input
+                      type="number"
+                      value={urgWeightG}
+                      onChange={(e) => setUrgWeightG(e.target.value)}
+                      placeholder="Weight g"
+                      className="h-8 rounded-md border border-slate-300 px-2"
+                    />
+                    <select
+                      value={urgPayment}
+                      onChange={(e) => setUrgPayment(e.target.value as "COD" | "prepaid")}
+                      className="h-8 rounded-md border border-slate-300 bg-white px-2"
+                    >
+                      <option value="COD">COD</option>
+                      <option value="prepaid">Prepaid</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={urgWinStart}
+                      onChange={(e) => setUrgWinStart(e.target.value)}
+                      placeholder="Start IST"
+                      className="h-8 rounded-md border border-slate-300 px-2"
+                    />
+                    <input
+                      type="text"
+                      value={urgWinEnd}
+                      onChange={(e) => setUrgWinEnd(e.target.value)}
+                      placeholder="End IST"
+                      className="h-8 rounded-md border border-slate-300 px-2"
+                    />
+                  </div>
+                )}
+
+                {disruptionType === "failed_delivery" && (
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Failure Reason</label>
+                    <input
+                      type="text"
+                      value={failReason}
+                      onChange={(e) => setFailReason(e.target.value)}
+                      className="w-full h-8 rounded-md border border-slate-300 px-2"
+                    />
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Button type="submit" size="sm" variant="primary" disabled={busy}>
+                    Trigger Disruption &amp; Compute Proposal
+                  </Button>
+                  {sim?.can_restore_previous && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => handleProposalAction("restore")}
+                      disabled={busy}
+                    >
+                      <Undo2 className="h-3.5 w-3.5" /> Restore Previous Plan
+                    </Button>
+                  )}
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+
+          {/* Pending Rolling-Horizon Proposal & Scenario A/B/C Financial Analysis */}
+          {prop && (
+            <Card className="border-amber-300 bg-amber-50/40" data-testid="pending-proposal-card">
+              <CardHeader className="py-2.5 border-amber-200 flex flex-row items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-amber-950">Proposed Route Reoptimisation</CardTitle>
+                  <p className="text-[11px] text-amber-800">{prop.trigger_event}</p>
+                </div>
+                <Badge variant="amber">Pending Dispatcher Review</Badge>
+              </CardHeader>
+              <CardContent className="space-y-3 text-xs">
+                {prop.operational_exception && (
+                  <div className="rounded-md border border-red-300 bg-red-50 p-2.5 text-red-900">
+                    <div className="font-semibold flex items-center gap-1">
+                      <AlertTriangle className="h-3.5 w-3.5" /> Operational Exception (
+                      {prop.operational_exception.unassigned_count} unassigned)
+                    </div>
+                    <p className="mt-0.5 text-[11px]">{prop.operational_exception.recommended_action}</p>
+                  </div>
+                )}
+
+                {prop.cost_analysis.savings_suppressed && (
+                  <div className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-700">
+                    {prop.cost_analysis.suppression_reason}
+                  </div>
+                )}
+
+                <div className="overflow-x-auto bg-white rounded-md border border-slate-200">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="px-2.5 py-1.5 text-left">Metric</th>
+                        <th className="px-2.5 py-1.5 text-right">A (Pre)</th>
+                        <th className="px-2.5 py-1.5 text-right">B (Fallback)</th>
+                        <th className="px-2.5 py-1.5 text-right">C (Optimised)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 tabular-nums">
+                      <tr>
+                        <td className="px-2.5 py-1.5 font-medium">Distance (km)</td>
+                        <td className="px-2.5 py-1.5 text-right">{prop.scenario_a.distance_km}</td>
+                        <td className="px-2.5 py-1.5 text-right">{prop.scenario_b.distance_km}</td>
+                        <td className="px-2.5 py-1.5 text-right font-semibold">{prop.scenario_c.distance_km}</td>
+                      </tr>
+                      <tr>
+                        <td className="px-2.5 py-1.5 font-medium">Rider Time (min)</td>
+                        <td className="px-2.5 py-1.5 text-right">{prop.scenario_a.rider_min}</td>
+                        <td className="px-2.5 py-1.5 text-right">{prop.scenario_b.rider_min}</td>
+                        <td className="px-2.5 py-1.5 text-right font-semibold">{prop.scenario_c.rider_min}</td>
+                      </tr>
+                      <tr>
+                        <td className="px-2.5 py-1.5 font-medium">Transfer Cost</td>
+                        <td className="px-2.5 py-1.5 text-right">{formatInr(prop.scenario_a.transfer_cost_rs)}</td>
+                        <td className="px-2.5 py-1.5 text-right">{formatInr(prop.scenario_b.transfer_cost_rs)}</td>
+                        <td className="px-2.5 py-1.5 text-right">{formatInr(prop.scenario_c.transfer_cost_rs)}</td>
+                      </tr>
+                      <tr>
+                        <td className="px-2.5 py-1.5 font-medium">Unassigned / Late</td>
+                        <td className="px-2.5 py-1.5 text-right">
+                          {prop.scenario_a.unassigned_orders} / {prop.scenario_a.delayed_deliveries}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right text-red-700 font-semibold">
+                          {prop.scenario_b.unassigned_orders} / {prop.scenario_b.delayed_deliveries}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right text-teal-700 font-semibold">
+                          {prop.scenario_c.unassigned_orders} / {prop.scenario_c.delayed_deliveries}
+                        </td>
+                      </tr>
+                      <tr className="bg-slate-50 font-semibold">
+                        <td className="px-2.5 py-1.5">Total Cost</td>
+                        <td className="px-2.5 py-1.5 text-right">{formatInr(prop.scenario_a.total_cost_rs)}</td>
+                        <td className="px-2.5 py-1.5 text-right text-red-700">{formatInr(prop.scenario_b.total_cost_rs)}</td>
+                        <td className="px-2.5 py-1.5 text-right text-teal-700">{formatInr(prop.scenario_c.total_cost_rs)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-center bg-white rounded-md border border-slate-200 p-2">
+                  <div>
+                    <div className="text-[10px] text-slate-500">Impact (B − A)</div>
+                    <div className="font-semibold text-red-700">{formatInr(prop.cost_analysis.disruption_impact_rs)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Loss Avoided (B − C)</div>
+                    <div className="font-semibold text-teal-700">{formatInr(prop.cost_analysis.estimated_loss_avoided_rs)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Residual (C − A)</div>
+                    <div className="font-semibold text-slate-900">{formatInr(prop.cost_analysis.residual_disruption_cost_rs)}</div>
+                  </div>
+                </div>
+
+                {/* Service Recovery Economics (Phase 5) */}
+                {prop.service_recovery && (
+                  <div
+                    data-testid="service-recovery-card"
+                    className="rounded-md border border-slate-200 bg-white p-2.5 space-y-2 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-slate-900">
+                      <span>Service Recovery Economics</span>
+                      <Badge variant={prop.service_recovery.rescued_orders > 0 ? "teal" : "neutral"}>
+                        {prop.service_recovery.rescued_orders} / {prop.service_recovery.unassigned_before_recovery} rescued ({prop.service_recovery.recovery_pct}%)
+                      </Badge>
+                    </div>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-slate-600 tabular-nums">
+                      <div>
+                        Orig. Outstanding: <b>{prop.service_recovery.original_outstanding_orders}</b>
+                      </div>
+                      <div>
+                        Remaining Unassigned: <b>{prop.service_recovery.remaining_unassigned_orders}</b>
+                      </div>
+                      <div>
+                        Immediate Op. Spend (B → C):{" "}
+                        <b>{formatInr(prop.service_recovery.additional_recovery_expenditure_rs)}</b>
+                      </div>
+                      <div>
+                        Add&apos;l Cost / Rescued Parcel:{" "}
+                        <b>
+                          {prop.service_recovery.additional_cost_per_rescued_parcel_rs !== null
+                            ? formatInr(prop.service_recovery.additional_cost_per_rescued_parcel_rs)
+                            : "—"}
+                        </b>
+                      </div>
+                      <div>
+                        Future Retry Exp. (B vs C):{" "}
+                        <b>
+                          {formatInr(prop.service_recovery.estimated_future_retry_expenditure_b_rs)} vs{" "}
+                          {formatInr(prop.service_recovery.estimated_future_retry_expenditure_c_rs)}
+                        </b>
+                      </div>
+                      <div>
+                        Handover Transfer Spend:{" "}
+                        <b>{formatInr(prop.service_recovery.additional_handover_expenditure_rs)}</b>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
+                      <label className="text-slate-600">Unresolved future cost (₹/parcel):</label>
+                      <input
+                        aria-label="Unresolved future cost"
+                        type="number"
+                        min="0"
+                        step="5"
+                        value={unresolvedFutureCost}
+                        onChange={(e) => setUnresolvedFutureCost(e.target.value)}
+                        className="w-20 h-7 rounded border border-slate-300 px-2 text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const r = await api.recalculateProposalRecovery(
+                              prop.proposal_id,
+                              Number(unresolvedFutureCost) || 0
+                            );
+                            applySimResponse(r.simulation);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        Update Recovery View
+                      </Button>
+                    </div>
+                    <div className="text-[10px] text-slate-500">{prop.service_recovery.policy_note}</div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => handleProposalAction("accept")}
+                    disabled={busy}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Accept Revised Plan
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => handleProposalAction("reject")}
+                    disabled={busy}
+                  >
+                    <XCircle className="h-3.5 w-3.5" /> Reject Proposal
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {/* Explainable Decision Panel */}
+          {latestDecision && (
+            <Card>
+              <CardHeader className="py-2.5">
+                <CardTitle>Decision Explanation ({latestDecision.decision_id})</CardTitle>
+              </CardHeader>
+              <CardContent className="text-xs space-y-2">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+                  <div>Trigger: <b>{latestDecision.triggering_event}</b></div>
+                  <div>Target: <b>{latestDecision.affected_entity}</b></div>
+                  <div>Before: <b>{latestDecision.previous_assignment}</b></div>
+                  <div>After: <b>{latestDecision.new_assignment}</b></div>
+                  <div>ETA: <b>{latestDecision.previous_eta_ist} → {latestDecision.updated_eta_ist}</b></div>
+                  <div>
+                    Fail Risk:{" "}
+                    <b>
+                      {(latestDecision.previous_failure_prob * 100).toFixed(1)}% →{" "}
+                      {(latestDecision.updated_failure_prob * 100).toFixed(1)}%
+                    </b>
+                  </div>
+                  <div>Δ Dist / Cost: <b>{latestDecision.additional_distance_km} km / {formatInr(latestDecision.additional_operating_cost_rs)}</b></div>
+                  <div>Retry Avoided / Net: <b>{formatInr(latestDecision.expected_retry_cost_avoided_rs)} / {formatInr(latestDecision.net_expected_benefit_rs)}</b></div>
+                </div>
+                <div className="rounded bg-slate-50 p-2 text-[11px] text-slate-700">
+                  <div><b>Reason:</b> {latestDecision.reason}</div>
+                  <div className="mt-1 text-slate-500">
+                    <b>Constraints:</b> {latestDecision.constraints_considered.join(" · ")}
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Grid: Customer Portal Links & Inbox + Event Timeline */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Card>
+          <CardHeader className="py-2.5 flex flex-row items-center justify-between gap-2">
+            <CardTitle>Customer Portal Links &amp; Incoming Requests</CardTitle>
+            {custTokens?.tokens?.[0] && (
+              <Link
+                href={`/customer/track/${custTokens.tokens[0].token}`}
+                target="_blank"
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:underline"
+              >
+                Open Sample Portal ({custTokens.tokens[0].order_id}) <ExternalLink className="h-3 w-3" />
+              </Link>
+            )}
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs">
+            <div className="flex flex-wrap gap-1.5">
+              {(custTokens?.tokens ?? []).slice(0, 6).map((t) => (
+                <Link
+                  key={t.token}
+                  href={`/customer/track/${t.token}`}
+                  target="_blank"
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 hover:bg-slate-100"
+                >
+                  <Truck className="h-3 w-3 text-slate-500" />
+                  <span>{t.order_id}</span>
+                </Link>
+              ))}
+            </div>
+            {(sim?.customer_requests ?? []).length === 0 ? (
+              <div className="text-slate-500 py-2">
+                No incoming customer portal requests yet. Open any customer link above to simulate confirmation, landmark, or slot change.
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                {sim?.customer_requests.map((cr) => (
+                  <div key={cr.request_id} className="rounded border border-slate-200 p-2 bg-slate-50/70">
+                    <div className="flex items-center justify-between font-medium text-slate-900">
+                      <span>{cr.order_id} · {cr.action}</span>
+                      <span className="text-[11px] text-slate-500">{cr.sim_time_ist} IST</span>
+                    </div>
+                    <div className="text-slate-600 mt-0.5">{cr.summary}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="py-2.5">
+            <CardTitle>Live Operational Timeline</CardTitle>
+          </CardHeader>
+          <CardContent className="max-h-64 overflow-y-auto space-y-1.5 text-xs">
+            {(sim?.timeline ?? []).map((ev) => (
+              <div key={ev.event_id} className="border-l-2 border-teal-600 pl-2.5 py-1">
+                <div className="flex items-center justify-between gap-2 font-medium text-slate-900">
+                  <span>{ev.title}</span>
+                  <span className="text-[11px] text-slate-500 tabular-nums">{ev.sim_time_ist} IST</span>
+                </div>
+                <div className="text-slate-600 text-[11px]">{ev.summary}</div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}

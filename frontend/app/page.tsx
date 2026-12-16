@@ -1,0 +1,313 @@
+"use client";
+
+import React from "react";
+import Link from "next/link";
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+  ResponsiveContainer,
+} from "recharts";
+import {
+  Package,
+  IndianRupee,
+  ShieldAlert,
+  Users,
+  Layers,
+  TrendingDown,
+  ArrowRight,
+  RotateCcw,
+} from "lucide-react";
+import {
+  useConsolidation,
+  useInvalidateAllRaahi,
+  usePlansCompare,
+  useRiderAssignments,
+  useRiskPredictions,
+  useRouteGeometry,
+  useScenarios,
+  useSnapshots,
+} from "@/hooks/useRaahi";
+import { api } from "@/lib/api";
+import { formatInr } from "@/lib/utils";
+import { RouteMap } from "@/components/RouteMap";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  KpiCard,
+} from "@/components/ui/primitives";
+
+export default function OverviewPage() {
+  const { data: scenarios } = useScenarios();
+  const { data: compare } = usePlansCompare("S1");
+  const { data: risk } = useRiskPredictions("D");
+  const { data: consolidation } = useConsolidation("D");
+  const { data: geometry } = useRouteGeometry("D");
+  const { data: assignments } = useRiderAssignments("D", "all");
+  const { data: snapshots } = useSnapshots();
+  const invalidate = useInvalidateAllRaahi();
+  const [busy, setBusy] = React.useState(false);
+
+  const planD = compare?.plans.find((p) => p.plan_key === "D");
+  const sav = compare?.headline_savings_primary;
+  const activeRiders = assignments?.riders.filter((r) => r.stops.length > 0).length ?? 0;
+
+  const chartData =
+    compare?.plans.map((p) => ({
+      name: p.plan_key,
+      Travel: p.travel_rs,
+      Labour: p.labour_rs,
+      Retry: p.retry_rs,
+      Contact: p.contact_rs,
+    })) ?? [];
+
+  const handleLoadDemo = async () => {
+    setBusy(true);
+    try {
+      await api.loadDemo("demo60", 42);
+      await invalidate();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900">Dispatch Overview</h1>
+          <p className="text-xs text-slate-500 mt-0.5">
+            {scenarios?.active_meta.batch_name ?? "Active batch"} · Date:{" "}
+            {scenarios?.active_meta.planning_date ?? "2026-12-15"} · Comparison baseline:{" "}
+            <b>S1 (Sequential Time-Aware NN)</b> vs <b>Plan D</b> · Payment:{" "}
+            <b>{compare?.payment_model === "fixed_shift" ? "Fixed Shift" : "Active Route"}</b>
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="outline" onClick={handleLoadDemo} disabled={busy}>
+            <RotateCcw className="h-3.5 w-3.5" />
+            Load 60-Order Demo
+          </Button>
+          <Link href="/routes">
+            <Button size="sm" variant="primary">
+              Open Route Planner <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </Link>
+        </div>
+      </div>
+
+      {/* 6 KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
+        <KpiCard
+          label="Total Orders"
+          value={String(planD?.original_count ?? scenarios?.active_meta ? planD?.original_count ?? "—" : "—")}
+          sub={`${planD?.assigned_count ?? 0} assigned · ${planD?.on_time_count ?? 0} on-time`}
+          icon={<Package className="h-4 w-4" />}
+        />
+        <KpiCard
+          label="Est. Saving / Order"
+          value={
+            sav?.suppressed
+              ? "Suppressed"
+              : formatInr(sav?.estimated_saving_per_order_rs)
+          }
+          sub={
+            sav?.suppressed
+              ? sav.suppression_reason
+              : `${sav?.saving_percent?.toFixed(1) ?? "0.0"}% vs ${compare?.primary_baseline}`
+          }
+          tone={
+            sav?.suppressed
+              ? "amber"
+              : (sav?.estimated_saving_per_order_rs ?? 0) >= 0
+              ? "teal"
+              : "red"
+          }
+          icon={<TrendingDown className="h-4 w-4" />}
+        />
+        <KpiCard
+          label="Total Est. Savings"
+          value={
+            sav?.suppressed ? "—" : formatInr(sav?.estimated_saving_total_rs)
+          }
+          sub={`Plan D: ${formatInr(planD?.expected_total_rs)}`}
+          tone="teal"
+          icon={<IndianRupee className="h-4 w-4" />}
+        />
+        <KpiCard
+          label="High-Risk Parcels"
+          value={String(risk?.high_risk_count ?? 0)}
+          sub={`Threshold ≥ ${Math.round((risk?.review_threshold ?? 0.4) * 100)}% · ${risk?.expected_failures ?? 0} exp. fail`}
+          tone={(risk?.high_risk_count ?? 0) > 0 ? "amber" : "default"}
+          icon={<ShieldAlert className="h-4 w-4" />}
+        />
+        <KpiCard
+          label="Assigned Riders"
+          value={`${activeRiders} / ${assignments?.riders.length ?? 4}`}
+          sub={`${planD?.total_km ?? 0} km · ${planD?.total_paid_minutes ?? 0} route min`}
+          icon={<Users className="h-4 w-4" />}
+        />
+        <KpiCard
+          label="Consolidated Visits"
+          value={`${consolidation?.resulting_visits ?? 0} stops`}
+          sub={`${consolidation?.shared_visit_count ?? 0} shared gates · ${consolidation?.total_entry_saved_min ?? 0}m saved`}
+          tone="teal"
+          icon={<Layers className="h-4 w-4" />}
+        />
+      </div>
+
+      {/* Main Grid: Interactive Map + Cost Comparison Chart */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <Card className="xl:col-span-7 overflow-hidden">
+          <CardHeader className="flex flex-row items-center justify-between">
+            <div>
+              <CardTitle>Active Hub Route Map (Plan D)</CardTitle>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {geometry?.matrix_source ?? "Loading matrix..."}
+              </p>
+            </div>
+            <Link href="/routes" className="text-xs font-medium text-teal-700 hover:underline">
+              Full Planner →
+            </Link>
+          </CardHeader>
+          <CardContent className="p-3">
+            <RouteMap
+              geometry={geometry}
+              assignments={assignments?.riders ?? []}
+              heightClass="h-[380px]"
+            />
+          </CardContent>
+        </Card>
+
+        <Card className="xl:col-span-5">
+          <CardHeader className="flex flex-row items-center justify-between">
+            <div>
+              <CardTitle>Plan Cost Comparison (₹)</CardTitle>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Travel + Labour + Expected Retry + Contact across S1, A, S2, S3, B, C, D
+              </p>
+            </div>
+            <Link href="/simulator" className="text-xs font-medium text-teal-700 hover:underline">
+              Simulator →
+            </Link>
+          </CardHeader>
+          <CardContent>
+            <div className="h-[340px] w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={chartData} margin={{ top: 10, right: 10, left: 0, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
+                  <XAxis dataKey="name" tick={{ fontSize: 12 }} />
+                  <YAxis tick={{ fontSize: 11 }} />
+                  <Tooltip formatter={(val: number) => formatInr(val)} />
+                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Bar dataKey="Travel" stackId="a" fill="#0F4C81" isAnimationActive={false} />
+                  <Bar dataKey="Labour" stackId="a" fill="#3B82F6" isAnimationActive={false} />
+                  <Bar dataKey="Retry" stackId="a" fill="#D97706" isAnimationActive={false} />
+                  <Bar dataKey="Contact" stackId="a" fill="#64748B" isAnimationActive={false} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Operational Activity & Plan Snapshots */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between">
+            <CardTitle>Top High-Risk Orders Requiring Review</CardTitle>
+            <Link href="/risk" className="text-xs font-medium text-teal-700 hover:underline">
+              Review Queue →
+            </Link>
+          </CardHeader>
+          <CardContent className="p-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2 text-left font-medium">Order</th>
+                    <th className="px-3 py-2 text-left font-medium">Rider / ETA</th>
+                    <th className="px-3 py-2 text-right font-medium">Current Risk</th>
+                    <th className="px-3 py-2 text-left font-medium">Suggested Slot</th>
+                    <th className="px-3 py-2 text-right font-medium">Avoidable Retry</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(risk?.review_queue ?? []).slice(0, 6).map((q) => (
+                    <tr key={q.order_id} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-medium text-slate-900">
+                        {q.order_id} <span className="text-slate-400">({q.entrance_id})</span>
+                      </td>
+                      <td className="px-3 py-2 text-slate-600">
+                        {q.rider_id} · {q.current_eta_ist} IST
+                      </td>
+                      <td className="px-3 py-2 text-right font-medium text-amber-700 tabular-nums">
+                        {(q.current_prob * 100).toFixed(1)}%
+                      </td>
+                      <td className="px-3 py-2 text-slate-700">
+                        {q.suggested_slot ? `${q.suggested_slot} (${q.suggested_window_ist})` : "None"}
+                      </td>
+                      <td className="px-3 py-2 text-right font-medium text-teal-700 tabular-nums">
+                        {formatInr(q.avoidable_retry_rs)}
+                      </td>
+                    </tr>
+                  ))}
+                  {(!risk?.review_queue || risk.review_queue.length === 0) && (
+                    <tr>
+                      <td colSpan={5} className="px-3 py-4 text-center text-slate-500">
+                        No orders flagged for slot review.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Operational Activity &amp; Plan Snapshots</CardTitle>
+          </CardHeader>
+          <CardContent className="p-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2 text-left font-medium">Version</th>
+                    <th className="px-3 py-2 text-left font-medium">Trigger</th>
+                    <th className="px-3 py-2 text-right font-medium">Contacts</th>
+                    <th className="px-3 py-2 text-left font-medium">Created (IST)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(snapshots?.snapshots ?? []).slice(0, 6).map((s) => (
+                    <tr key={s.snapshot_id} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-medium">
+                        <Badge variant={s.snapshot_id === snapshots?.active_snapshot_id ? "teal" : "neutral"}>
+                          v{s.version_num}
+                        </Badge>
+                      </td>
+                      <td className="px-3 py-2 text-slate-800">{s.trigger_reason}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{s.contact_count}</td>
+                      <td className="px-3 py-2 text-slate-500">{s.created_at_ist}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}

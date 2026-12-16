@@ -1,0 +1,4 @@
+batch_id,order_id,rider_id,attempt_number,status,failure_reason,recorded_at_ist
+BATCH_ANON_20261215,ORD_ANON_001,R3,1,failed,Customer not available,2026-12-15 16:49:10 IST
+BATCH_ANON_20261215,ORD_ANON_001,R3,2,delivered,,2026-12-15 17:42:05 IST
+BATCH_ANON_20261215,ORD_ANON_002,R3,1,delivered,,2026-12-15 16:51:20 IST

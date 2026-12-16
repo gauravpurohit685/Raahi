@@ -1,0 +1,273 @@
+import type {
+  BenchmarksResponse,
+  ConsolidationResponse,
+  BusinessRoiResponse,
+  CostBreakdownResponse,
+  CustomerPortalView,
+  DataQualityReport,
+  DemoModeStatus,
+  GeoAnalyticsResponse,
+  HealthResponse,
+  JobStatus,
+  OrdersResponse,
+  PendingProposal,
+  PlansCompareResponse,
+  RiderAssignmentsResponse,
+  RiderOutcomesResponse,
+  RiskPredictionsResponse,
+  RouteGeometryResponse,
+  ScenarioSettings,
+  ScenariosResponse,
+  SimulationStateResponse,
+  SnapshotsResponse,
+} from "@/types/raahi";
+
+export const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
+
+export class ApiError extends Error {
+  status: number;
+  payload: unknown;
+
+  constructor(message: string, status: number, payload: unknown) {
+    super(message);
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(init?.headers || {}),
+    },
+    cache: "no-store",
+  });
+
+  if (!res.ok) {
+    let payload: unknown = null;
+    let msg = `API error (${res.status})`;
+    try {
+      payload = await res.json();
+      if (payload && typeof payload === "object" && "detail" in payload) {
+        const d = (payload as { detail: unknown }).detail;
+        if (typeof d === "string") msg = d;
+        else if (d && typeof d === "object" && "detail" in d) {
+          msg = String((d as { detail: unknown }).detail);
+        }
+      }
+    } catch {
+      msg = await res.text();
+    }
+    throw new ApiError(msg, res.status, payload);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  health: () => fetchJson<HealthResponse>("/api/v1/health"),
+  scenarios: () => fetchJson<ScenariosResponse>("/api/v1/scenarios"),
+  loadDemo: (fixture: "demo60" | "three_parcel" | "stress" = "demo60", seed = 42) =>
+    fetchJson<{ batch_id: string; order_count: number }>("/api/v1/demo/load", {
+      method: "POST",
+      body: JSON.stringify({ fixture, seed }),
+    }),
+  resetDemo: () => fetchJson<{ batch_id: string }>("/api/v1/demo/reset", { method: "POST" }),
+  uploadOrdersCsv: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return fetchJson<{
+      batch_id: string;
+      order_count: number;
+      snapshot_id: string;
+      version_num: number;
+      data_quality_report?: DataQualityReport;
+    }>("/api/v1/orders/upload", { method: "POST", body: fd });
+  },
+  orders: (params: {
+    search?: string;
+    payment?: string;
+    address_type?: string;
+    high_risk_only?: boolean;
+    page?: number;
+    page_size?: number;
+    plan?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set("search", params.search);
+    if (params.payment && params.payment !== "all") qs.set("payment", params.payment);
+    if (params.address_type && params.address_type !== "all") qs.set("address_type", params.address_type);
+    if (params.high_risk_only) qs.set("high_risk_only", "true");
+    qs.set("page", String(params.page ?? 1));
+    qs.set("page_size", String(params.page_size ?? 25));
+    qs.set("plan", params.plan ?? "D");
+    return fetchJson<OrdersResponse>(`/api/v1/orders?${qs.toString()}`);
+  },
+  updateSettings: (
+    batchId: string,
+    patch: Partial<ScenarioSettings> & { clear_failure_prevalence_target?: boolean }
+  ) =>
+    fetchJson<{ batch_id: string; settings: ScenarioSettings; stale_plans: boolean }>(
+      `/api/v1/scenarios/${encodeURIComponent(batchId)}/settings`,
+      { method: "PATCH", body: JSON.stringify(patch) }
+    ),
+  optimise: (sync = false, allow_parcel_split = true) =>
+    fetchJson<JobStatus>("/api/v1/optimise", {
+      method: "POST",
+      body: JSON.stringify({ sync, allow_parcel_split }),
+    }),
+  jobStatus: (jobId: string) => fetchJson<JobStatus>(`/api/v1/jobs/${encodeURIComponent(jobId)}`),
+  replan: (allow_parcel_split = true) =>
+    fetchJson<JobStatus>(`/api/v1/replan?allow_parcel_split=${allow_parcel_split}`, { method: "POST" }),
+  routeGeometry: (plan = "D") => fetchJson<RouteGeometryResponse>(`/api/v1/routes/geometry?plan=${plan}`),
+  riderAssignments: (plan = "D", riderId = "all") =>
+    fetchJson<RiderAssignmentsResponse>(
+      `/api/v1/riders/assignments?plan=${plan}&rider_id=${encodeURIComponent(riderId)}`
+    ),
+  consolidation: (plan = "D") => fetchJson<ConsolidationResponse>(`/api/v1/consolidation?plan=${plan}`),
+  riskPredictions: (plan = "D") => fetchJson<RiskPredictionsResponse>(`/api/v1/risk/predictions?plan=${plan}`),
+  confirmAvailability: (order_id: string, confirmed_start_ist: string, confirmed_end_ist: string) =>
+    fetchJson<{
+      order_id: string;
+      confirmed_start_ist: string;
+      confirmed_end_ist: string;
+      contact_count: number;
+      snapshot_id: string;
+      version_num: number;
+    }>("/api/v1/confirmations", {
+      method: "POST",
+      body: JSON.stringify({ order_id, confirmed_start_ist, confirmed_end_ist }),
+    }),
+  comparePlans: (baseline = "S1") =>
+    fetchJson<PlansCompareResponse>(`/api/v1/plans/compare?baseline=${encodeURIComponent(baseline)}`),
+  costBreakdown: (plan = "D") => fetchJson<CostBreakdownResponse>(`/api/v1/costs/breakdown?plan=${plan}`),
+  riderOutcomes: () => fetchJson<RiderOutcomesResponse>("/api/v1/rider/outcomes"),
+  recordRiderOutcome: (payload: {
+    order_id: string;
+    rider_id: string;
+    status: "delivered" | "failed";
+    failure_reason: string;
+  }) =>
+    fetchJson<{ message: string } & RiderOutcomesResponse>("/api/v1/rider/outcomes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  snapshots: () => fetchJson<SnapshotsResponse>("/api/v1/snapshots"),
+  restoreSnapshot: (snapshotId: string) =>
+    fetchJson<{ restored_version: number; new_snapshot_id: string; new_version_num: number }>(
+      `/api/v1/snapshots/${encodeURIComponent(snapshotId)}/restore`,
+      { method: "POST" }
+    ),
+  benchmarks: () => fetchJson<BenchmarksResponse>("/api/v1/benchmarks"),
+  templateUrl: () => `${API_BASE}/api/v1/orders/template`,
+  exportUrl: (kind: "manifest" | "ledger" | "exceptions" | "orders", plan = "D") =>
+    `${API_BASE}/api/v1/exports/${kind}?plan=${plan}`,
+  simStreamUrl: (intervalMs = 700) => `${API_BASE}/api/v1/sim/stream?interval_ms=${intervalMs}`,
+  simState: () => fetchJson<SimulationStateResponse>("/api/v1/sim/state"),
+  simControl: (payload: {
+    action: "start" | "pause" | "resume" | "reset" | "next_event" | "set_speed" | "tick";
+    speed?: 1 | 2 | 5 | 10 | 60;
+    tick_seconds?: number;
+  }) =>
+    fetchJson<SimulationStateResponse>("/api/v1/sim/control", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  triggerDisruption: (payload: {
+    event_type:
+      | "customer_unavailable"
+      | "traffic_congestion"
+      | "rider_breakdown"
+      | "road_closure"
+      | "urgent_order"
+      | "order_cancellation"
+      | "failed_delivery";
+    params: Record<string, unknown>;
+    idempotency_key?: string;
+  }) =>
+    fetchJson<{
+      accepted: boolean;
+      deduplicated: boolean;
+      message: string;
+      proposal: PendingProposal | null;
+      simulation: SimulationStateResponse;
+    }>("/api/v1/disruptions/trigger", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  acceptProposal: (proposalId: string) =>
+    fetchJson<{ status: string; proposal_id: string; simulation: SimulationStateResponse }>(
+      `/api/v1/disruptions/proposal/${encodeURIComponent(proposalId)}/accept`,
+      { method: "POST" }
+    ),
+  rejectProposal: (proposalId: string) =>
+    fetchJson<{ status: string; proposal_id: string; simulation: SimulationStateResponse }>(
+      `/api/v1/disruptions/proposal/${encodeURIComponent(proposalId)}/reject`,
+      { method: "POST" }
+    ),
+  restoreDisruptionPlan: () =>
+    fetchJson<{ status: string; restored_tag: string; simulation: SimulationStateResponse }>(
+      "/api/v1/disruptions/restore",
+      { method: "POST" }
+    ),
+  customerTokens: () =>
+    fetchJson<{
+      tokens: Array<{ order_id: string; entrance_id: string; token: string; status: string }>;
+    }>("/api/v1/customer/tokens"),
+  customerTrack: (token: string) =>
+    fetchJson<CustomerPortalView>(`/api/v1/customer/track/${encodeURIComponent(token)}`),
+  customerAction: (
+    token: string,
+    payload: {
+      action: "confirm_availability" | "request_slot" | "add_landmark" | "authorize_security_desk";
+      start_ist?: string;
+      end_ist?: string;
+      landmark?: string;
+      authorized?: boolean;
+    }
+  ) =>
+    fetchJson<{
+      message: string;
+      customer_view: CustomerPortalView;
+      proposal: PendingProposal | null;
+    }>(`/api/v1/customer/track/${encodeURIComponent(token)}/action`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  demoModeState: () => fetchJson<DemoModeStatus>("/api/v1/demo-mode/state"),
+  demoModeStep: (step: number) =>
+    fetchJson<{
+      step_executed: number;
+      note: string;
+      demo_mode: DemoModeStatus;
+      simulation: SimulationStateResponse;
+    }>("/api/v1/demo-mode/step", {
+      method: "POST",
+      body: JSON.stringify({ step }),
+    }),
+  demoModeReset: () =>
+    fetchJson<{ demo_mode: DemoModeStatus; simulation: SimulationStateResponse }>(
+      "/api/v1/demo-mode/reset",
+      { method: "POST" }
+    ),
+  recalculateProposalRecovery: (proposalId: string, unresolvedCostRs: number) =>
+    fetchJson<{ proposal: PendingProposal; simulation: SimulationStateResponse }>(
+      `/api/v1/disruptions/proposal/${encodeURIComponent(proposalId)}/recalculate?unresolved_cost_rs=${encodeURIComponent(String(unresolvedCostRs))}`,
+      { method: "POST" }
+    ),
+  businessRoiDefault: () => fetchJson<BusinessRoiResponse>("/api/v1/business/roi"),
+  computeBusinessRoi: (payload: Record<string, unknown>) =>
+    fetchJson<BusinessRoiResponse>("/api/v1/business/roi", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  geoAnalytics: (plan = "D", riderId = "all", minSampleSize = 3) =>
+    fetchJson<GeoAnalyticsResponse>(
+      `/api/v1/analytics/geo?plan=${encodeURIComponent(plan)}&rider_id=${encodeURIComponent(riderId)}&min_sample_size=${minSampleSize}`
+    ),
+  realTemplateUrl: (
+    kind: "orders" | "historical_attempts" | "riders" | "delivery_outcomes"
+  ) => `${API_BASE}/api/v1/templates/${kind}`,
+};

@@ -1,0 +1,300 @@
+"use client";
+
+import React, { use, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CheckCircle2,
+  Clock,
+  MapPin,
+  Package,
+  ShieldCheck,
+  Bell,
+  AlertCircle,
+} from "lucide-react";
+import { api, ApiError } from "@/lib/api";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/primitives";
+
+export default function CustomerTrackPage({
+  params,
+}: {
+  params: Promise<{ token: string }>;
+}) {
+  const { token } = use(params);
+  const qc = useQueryClient();
+
+  const { data: view, isLoading, isError, error } = useQuery({
+    queryKey: ["customerTrack", token],
+    queryFn: () => api.customerTrack(token),
+    retry: 1,
+  });
+
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [landmarkInput, setLandmarkInput] = useState("");
+  const [selectedSlotIdx, setSelectedSlotIdx] = useState(0);
+
+  const submitAction = async (payload: Parameters<typeof api.customerAction>[1]) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await api.customerAction(token, payload);
+      qc.setQueryData(["customerTrack", token], res.customer_view);
+      setFeedback({ kind: "ok", text: res.message });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : "Could not update delivery preferences.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 text-sm text-slate-600">
+        Loading your parcel tracking details...
+      </div>
+    );
+  }
+
+  if (isError || !view) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+        <Card className="max-w-md w-full border-red-200">
+          <CardHeader>
+            <CardTitle className="text-red-800 flex items-center gap-2">
+              <AlertCircle className="h-4 w-4" /> Tracking Link Unavailable
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-sm text-slate-600">
+            {(error as Error)?.message || "Invalid or expired tracking token. Only authorized single-order links are accessible."}
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  const chosenSlot = view.feasible_slots[selectedSlotIdx] ?? view.feasible_slots[0];
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      {/* Clean standalone customer header */}
+      <header className="bg-[#0B1F3A] text-white py-4 px-4 sm:px-6 border-b border-slate-800">
+        <div className="max-w-2xl mx-auto flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="h-8 w-8 rounded-md bg-teal-600 flex items-center justify-center font-bold text-white">
+              R
+            </div>
+            <div>
+              <div className="text-sm font-semibold">Raahi Parcel Delivery Tracking</div>
+              <div className="text-[11px] text-slate-300">
+                Single-order tracking portal · {view.customer_alias}
+              </div>
+            </div>
+          </div>
+          <Badge variant="teal">SYNTHETIC DEMO</Badge>
+        </div>
+      </header>
+
+      <main className="max-w-2xl mx-auto p-4 sm:p-6 space-y-4">
+        {feedback && (
+          <div
+            className={`rounded-md border px-4 py-3 text-xs flex items-center gap-2 ${
+              feedback.kind === "ok"
+                ? "border-teal-200 bg-teal-50 text-teal-900"
+                : "border-red-200 bg-red-50 text-red-900"
+            }`}
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>{feedback.text}</span>
+          </div>
+        )}
+
+        {/* Order Status Summary Card */}
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-2">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <Package className="h-4 w-4 text-teal-700" /> Order {view.order_id}
+              </CardTitle>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Gate {view.entrance_id} · {view.weight_g.toLocaleString("en-IN")} g · {view.payment}
+              </p>
+            </div>
+            <Badge
+              variant={
+                view.delivery_status === "delivered"
+                  ? "teal"
+                  : view.delivery_status === "failed" || view.delivery_status === "cancelled"
+                  ? "red"
+                  : "amber"
+              }
+            >
+              {view.delivery_status.toUpperCase()}
+            </Badge>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="rounded-md bg-slate-50 border border-slate-200 p-3">
+              <div className="text-slate-500 flex items-center gap-1">
+                <Clock className="h-3.5 w-3.5" /> Expected Delivery ETA Window
+              </div>
+              <div className="text-base font-semibold text-slate-900 mt-1">{view.eta_window_ist}</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Scheduled arrival: {view.exact_eta_ist}
+              </div>
+            </div>
+
+            <div className="rounded-md bg-slate-50 border border-slate-200 p-3">
+              <div className="text-slate-500">Customer Availability Window</div>
+              <div className="text-sm font-semibold text-slate-900 mt-1">
+                {view.confirmed_window_ist ?? view.promised_window_ist}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {view.availability_confirmed ? "Confirmed by customer" : "Original promised window"}
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Customer Actions */}
+        {view.delivery_status === "pending" && (
+          <Card>
+            <CardHeader>
+              <CardTitle>Manage Delivery Preferences</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4 text-xs">
+              {/* Confirm Current Window */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                <div>
+                  <div className="font-semibold text-slate-800">Confirm I Will Be Available</div>
+                  <div className="text-slate-500">Locks your availability for today&apos;s expected ETA window.</div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy}
+                  onClick={() => submitAction({ action: "confirm_availability" })}
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {view.availability_confirmed ? "Availability Confirmed" : "Confirm Availability"}
+                </Button>
+              </div>
+
+              {/* Request Feasible Alternative Slot */}
+              {view.feasible_slots.length > 0 && (
+                <div className="space-y-2 pb-3 border-b border-slate-100">
+                  <div className="font-semibold text-slate-800">Request Another Feasible Delivery Slot</div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <select
+                      aria-label="Select feasible delivery slot"
+                      value={selectedSlotIdx}
+                      onChange={(e) => setSelectedSlotIdx(Number(e.target.value))}
+                      className="flex-1 h-9 rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                    >
+                      {view.feasible_slots.map((sl, idx) => (
+                        <option key={sl.slot} value={idx}>
+                          {sl.label} ({sl.start_ist}–{sl.end_ist} IST)
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || !chosenSlot}
+                      onClick={() =>
+                        chosenSlot &&
+                        submitAction({
+                          action: "request_slot",
+                          start_ist: chosenSlot.start_ist,
+                          end_ist: chosenSlot.end_ist,
+                        })
+                      }
+                    >
+                      Request Slot Change
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* Address Landmark */}
+              <div className="space-y-2 pb-3 border-b border-slate-100">
+                <div className="font-semibold text-slate-800 flex items-center gap-1">
+                  <MapPin className="h-3.5 w-3.5 text-slate-500" /> Add Gate / Building Landmark
+                </div>
+                {view.landmark_note && (
+                  <div className="text-[11px] text-teal-800 bg-teal-50 border border-teal-200 rounded px-2 py-1">
+                    Saved landmark: {view.landmark_note}
+                  </div>
+                )}
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={landmarkInput}
+                    onChange={(e) => setLandmarkInput(e.target.value)}
+                    placeholder="e.g. Opposite HSR Club Main Gate"
+                    className="flex-1 h-9 rounded-md border border-slate-300 bg-white px-3 text-xs"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || !landmarkInput.trim()}
+                    onClick={() => submitAction({ action: "add_landmark", landmark: landmarkInput })}
+                  >
+                    Save Landmark
+                  </Button>
+                </div>
+              </div>
+
+              {/* Security-Desk Authorization */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-slate-800 flex items-center gap-1">
+                    <ShieldCheck className="h-3.5 w-3.5 text-teal-700" /> Authorize Security-Desk Drop-Off
+                  </div>
+                  <div className="text-slate-500">
+                    Allows rider to hand over parcel to building security desk if unreachable.
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant={view.security_desk_authorized ? "secondary" : "outline"}
+                  disabled={busy}
+                  onClick={() =>
+                    submitAction({
+                      action: "authorize_security_desk",
+                      authorized: !view.security_desk_authorized,
+                    })
+                  }
+                >
+                  {view.security_desk_authorized ? "Security-Desk Authorized" : "Authorize Security Desk"}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {/* Simulated Notifications Feed */}
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Bell className="h-4 w-4 text-slate-600" /> Simulated Notifications &amp; Confirmations
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {view.notifications.map((n) => (
+              <div key={n.id} className="rounded border border-slate-200 bg-slate-50 p-2.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-500">
+                  <span className="font-medium text-teal-800">{n.channel}</span>
+                  <span>{n.timestamp_ist}</span>
+                </div>
+                <div className="text-slate-800 mt-1">{n.message}</div>
+              </div>
+            ))}
+            <p className="text-[11px] text-slate-500 pt-1">{view.simulated_notice}</p>
+          </CardContent>
+        </Card>
+      </main>
+    </div>
+  );
+}

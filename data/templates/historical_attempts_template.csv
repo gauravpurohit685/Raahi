@@ -1,0 +1,4 @@
+date,proposed_slot,weekday,address_type,payment,preferred_slot,prior_attempts,prior_failures,address_complete,outcome_status,failed_first_attempt
+2026-09-16,afternoon,Wednesday,home,COD,evening,3,2,0,completed,1
+2026-09-16,morning,Wednesday,office,prepaid,morning,5,0,1,completed,0
+2026-09-17,evening,Thursday,home,prepaid,evening,0,0,1,cancelled_before_dispatch,
