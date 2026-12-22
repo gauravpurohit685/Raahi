@@ -3,7 +3,7 @@ services:
     name: raahi-api
     runtime: python
     plan: free
-    buildCommand: python -m pip install --upgrade pip && python -m pip install --only-binary=:all: -r requirements-render.txt
+    buildCommand: 'python -m pip install --upgrade pip && python -m pip install --only-binary=:all: -r requirements-render.txt'
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1
     healthCheckPath: /api/v1/health
     envVars:
