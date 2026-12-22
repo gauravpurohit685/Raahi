@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: raahi-api
+    runtime: python
+    plan: free
+    buildCommand: python -m pip install --upgrade pip && python -m pip install --only-binary=:all: -r requirements-render.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.4
+      - key: RAAHI_DB_PATH
+        value: /tmp/raahi.sqlite3
+      - key: RAAHI_PUBLIC_DEMO
+        value: "1"
+      - key: RAAHI_ALLOWED_OSRM_URLS
+        value: https://router.project-osrm.org
+      - key: RAAHI_CORS_ORIGINS
+        sync: false

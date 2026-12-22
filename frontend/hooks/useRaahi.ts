@@ -9,7 +9,13 @@ export function useInvalidateAllRaahi() {
 }
 
 export function useHealth() {
-  return useQuery({ queryKey: ["health"], queryFn: api.health, retry: 1 });
+  return useQuery({
+    queryKey: ["health"],
+    queryFn: api.health,
+    retry: 4,
+    retryDelay: (attempt) => Math.min(2_000 * 2 ** attempt, 10_000),
+    refetchInterval: (query) => query.state.data ? false : 15_000,
+  });
 }
 
 export function useScenarios() {
@@ -84,7 +90,7 @@ export function useSimState(pollWhenRunning = true) {
     refetchInterval: (q) => {
       if (!pollWhenRunning) return false;
       const st = q.state.data?.status;
-      return st === "running" ? 700 : false;
+      return st === "running" ? 1_500 : false;
     },
   });
 }

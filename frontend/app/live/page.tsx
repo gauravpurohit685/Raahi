@@ -52,7 +52,8 @@ const SPEEDS: Array<1 | 2 | 5 | 10 | 60> = [1, 2, 5, 10, 60];
 export default function LiveOperationsPage() {
   const qc = useQueryClient();
   const invalidate = useInvalidateAllRaahi();
-  const { data: sim, isLoading } = useSimState(true);
+  const [sseConnected, setSseConnected] = useState(false);
+  const { data: sim, isLoading } = useSimState(!sseConnected);
   const { data: demoMode } = useDemoMode();
   const { data: custTokens } = useCustomerTokens();
 
@@ -87,7 +88,20 @@ export default function LiveOperationsPage() {
   useEffect(() => {
     if (sim?.status !== "running" || typeof EventSource === "undefined") return;
     const es = new EventSource(api.simStreamUrl(700));
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    const usePolling = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      setSseConnected(false);
+      es.close();
+    };
+    const watchStream = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(usePolling, 10_000);
+    };
+    es.onopen = () => { setSseConnected(true); watchStream(); };
+    es.onerror = usePolling;
     es.onmessage = (ev) => {
+      watchStream();
       try {
         const parsed = JSON.parse(ev.data) as SimulationStateResponse;
         qc.setQueryData(["simState"], parsed);
@@ -96,7 +110,9 @@ export default function LiveOperationsPage() {
       }
     };
     return () => {
+      if (stallTimer) clearTimeout(stallTimer);
       es.close();
+      setSseConnected(false);
     };
   }, [sim?.status, qc]);
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import asdict
 from typing import Any
 
@@ -43,8 +44,17 @@ router = APIRouter(prefix="/api/v1", tags=["Raahi API v1"])
 
 
 def get_service(request: Request) -> RaahiService:
-    svc: RaahiService = request.app.state.raahi_service
-    return svc
+    default: RaahiService = request.app.state.raahi_service
+    sessions = getattr(request.app.state, "demo_sessions", None)
+    if sessions is None:
+        return default
+    token = request.path_params.get("token") if request.url.path.startswith("/api/v1/customer/track/") else None
+    if token:
+        owner = sessions.find_customer_token(token)
+        if owner is not None:
+            return owner
+    session_id = request.headers.get("X-Raahi-Session") or request.query_params.get("session_id")
+    return sessions.get(session_id) if session_id else default
 
 
 @router.get("/health")
@@ -109,7 +119,13 @@ async def upload_orders_csv(
     file: UploadFile = File(...),
     svc: RaahiService = Depends(get_service),
 ) -> dict[str, Any]:
-    raw_bytes = await file.read()
+    if os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1":
+        raise HTTPException(status_code=403, detail="Uploads are disabled on the public synthetic demo.")
+    if file.filename and not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=415, detail="Only CSV uploads are supported.")
+    raw_bytes = await file.read(2 * 1024 * 1024 + 1)
+    if len(raw_bytes) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="CSV upload exceeds the 2 MB limit.")
     text = raw_bytes.decode("utf-8", errors="replace")
     ok, payload = svc.upload_csv_batch(file.filename or "uploaded.csv", text)
     if not ok:
@@ -246,9 +262,13 @@ def update_scenario_settings(
 @router.post("/optimise")
 def optimise_routes(req: OptimiseRequest, svc: RaahiService = Depends(get_service)) -> dict[str, Any]:
     try:
+        if os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1" and req.sync:
+            raise HTTPException(status_code=400, detail="Synchronous optimisation is disabled on the public demo.")
         return svc.start_optimisation_job(sync=req.sync, allow_parcel_split=req.allow_parcel_split)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
 
 
 @router.get("/jobs/{job_id}")
@@ -518,7 +538,10 @@ def replan_deliveries(
     allow_parcel_split: bool = Query(default=True),
     svc: RaahiService = Depends(get_service),
 ) -> dict[str, Any]:
-    return svc.start_optimisation_job(sync=True, allow_parcel_split=allow_parcel_split)
+    try:
+        return svc.start_optimisation_job(sync=True, allow_parcel_split=allow_parcel_split)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
 
 
 @router.get("/plans/compare")

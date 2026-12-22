@@ -18,6 +18,7 @@ frontend/.env.*
 # ==========================================
 # Personal / Private Customer Data & Runtime Uploads
 # ==========================================
+# Synthetic fixtures, templates, model, and verified road assets are versioned.
 data/private/
 data/uploads/
 *customer_pii*
@@ -50,6 +51,8 @@ frontend/node_modules/
 frontend/.next/
 frontend/.next-verify/
 frontend/out/
+frontend/.vercel/
+.vercel/
 frontend/next-env.d.ts
 *.tsbuildinfo
 

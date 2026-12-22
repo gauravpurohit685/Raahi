@@ -6,8 +6,10 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any, Iterable
 
 import httpx
@@ -17,6 +19,27 @@ from raahi.models import Order, ScenarioSettings, TravelMatrix
 EARTH_RADIUS_M = 6_371_000.0
 UNREACHABLE_SENTINEL = 10**9
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "cache"
+BUNDLED_CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "precomputed"
+
+
+def validate_public_routing_settings(settings: ScenarioSettings) -> None:
+    """Reject user-selected network destinations outside approved public OSRM providers."""
+    if os.getenv("RAAHI_PUBLIC_DEMO", "0") != "1" or settings.routing_provider != "osrm":
+        return
+    allowed = [url.strip().rstrip("/") for url in os.getenv("RAAHI_ALLOWED_OSRM_URLS", "https://router.project-osrm.org").split(",") if url.strip()]
+    candidate = settings.osrm_base_url.rstrip("/")
+    parsed = urlsplit(candidate)
+    if (
+        candidate not in allowed
+        or parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or settings.osrm_profile != "driving"
+    ):
+        raise ValueError("This OSRM endpoint or profile is not approved for the public demo.")
 
 
 def haversine_metres(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -272,6 +295,7 @@ def build_travel_matrix(
 
     Supports offline Haversine+detour and OSRM Table API with automatic offline fallback.
     """
+    validate_public_routing_settings(settings)
     if settings.detour_factor <= 0:
         raise ValueError("detour_factor must be positive.")
     if settings.speed_kmh <= 0:
@@ -303,12 +327,13 @@ def build_travel_matrix(
             return cached_m
 
         cache_file = c_dir / f"matrix_osrm_{osrm_key}.json"
-        if cache_file.exists():
-            mat_cached, errs = load_local_matrix_json(cache_file.read_text(encoding="utf-8"))
-            if mat_cached is not None and not errs:
-                mat_cached.cache_hit = True
-                _MATRIX_CACHE[osrm_key] = mat_cached
-                return mat_cached
+        for candidate in (cache_file, BUNDLED_CACHE_DIR / cache_file.name):
+            if candidate.exists():
+                mat_cached, errs = load_local_matrix_json(candidate.read_text(encoding="utf-8"))
+                if mat_cached is not None and not errs:
+                    mat_cached.cache_hit = True
+                    _MATRIX_CACHE[osrm_key] = mat_cached
+                    return mat_cached
 
         try:
             dist_m, dur_s = _fetch_osrm_table(
@@ -378,6 +403,7 @@ def get_route_geometry(
     timeout_s: float = 8.0,
 ) -> dict[str, Any]:
     """Fetch road-following GeoJSON coordinates via OSRM Route service, or schematic polyline offline."""
+    validate_public_routing_settings(settings)
     schematic_coords = [[round(lon, 6), round(lat, 6)] for lat, lon in waypoints]
     if len(waypoints) < 2:
         return {
@@ -412,13 +438,15 @@ def get_route_geometry(
 
     c_dir = cache_dir or DEFAULT_CACHE_DIR
     cache_file = c_dir / f"route_osrm_{geom_key}.json"
-    if cache_file.exists():
-        try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            _ROUTE_GEOM_CACHE[geom_key] = cached
-            return {**cached, "cache_hit": True}
-        except json.JSONDecodeError:
-            pass
+    for candidate in (cache_file, BUNDLED_CACHE_DIR / cache_file.name):
+        if candidate.exists():
+            try:
+                cached = json.loads(candidate.read_text(encoding="utf-8"))
+                if cached.get("geometry_source") == "osrm_road" and cached.get("coordinates"):
+                    _ROUTE_GEOM_CACHE[geom_key] = cached
+                    return {**cached, "cache_hit": True}
+            except (json.JSONDecodeError, AttributeError):
+                pass
 
     try:
         coord_str = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in waypoints)

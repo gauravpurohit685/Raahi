@@ -22,8 +22,27 @@ import type {
   SnapshotsResponse,
 } from "@/types/raahi";
 
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
+export const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL?.trim().replace(/\/+$/, "") ||
+  (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:8000");
+
+let memorySessionId: string | undefined;
+function getDemoSessionId(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const saved = window.localStorage.getItem("raahi_demo_session");
+    if (saved && /^[0-9a-f]{32}$/.test(saved)) return saved;
+  } catch {
+    // Browsers can disable local storage; keep the session for this tab instead.
+  }
+  if (!memorySessionId) memorySessionId = crypto.randomUUID().replace(/-/g, "");
+  try { window.localStorage.setItem("raahi_demo_session", memorySessionId); } catch { /* tab memory fallback */ }
+  return memorySessionId;
+}
+
+function sessionUrl(path: string): string {
+  const session = getDemoSessionId();
+  return `${API_BASE}${path}${session ? `${path.includes("?") ? "&" : "?"}session_id=${session}` : ""}`;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -37,33 +56,51 @@ export class ApiError extends Error {
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-      ...(init?.headers || {}),
-    },
-    cache: "no-store",
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), path === "/api/v1/health" ? 90_000 : 30_000);
+  const sessionId = getDemoSessionId();
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+        ...(init?.headers || {}),
+        ...(sessionId ? { "X-Raahi-Session": sessionId } : {}),
+      },
+      cache: "no-store",
+    });
 
-  if (!res.ok) {
-    let payload: unknown = null;
-    let msg = `API error (${res.status})`;
-    try {
-      payload = await res.json();
-      if (payload && typeof payload === "object" && "detail" in payload) {
-        const d = (payload as { detail: unknown }).detail;
-        if (typeof d === "string") msg = d;
-        else if (d && typeof d === "object" && "detail" in d) {
-          msg = String((d as { detail: unknown }).detail);
+    if (!res.ok) {
+      let payload: unknown = null;
+      let msg = `API error (${res.status})`;
+      try {
+        payload = await res.json();
+        if (payload && typeof payload === "object" && "detail" in payload) {
+          const detail = (payload as { detail: unknown }).detail;
+          if (typeof detail === "string") msg = detail;
+          else if (detail && typeof detail === "object" && "detail" in detail) {
+            msg = String((detail as { detail: unknown }).detail);
+          }
         }
-      }
-    } catch {
-      msg = await res.text();
+      } catch { /* keep HTTP status message */ }
+      throw new ApiError(msg, res.status, payload);
     }
-    throw new ApiError(msg, res.status, payload);
+    return await res.json() as T;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(
+      error instanceof DOMException && error.name === "AbortError"
+        ? "The API timed out while waking or processing this request. Please retry."
+        : error instanceof SyntaxError
+        ? "The API returned an invalid response. Please retry."
+        : "The API is temporarily unavailable. Please retry.",
+      0,
+      null
+    );
+  } finally {
+    clearTimeout(timeout);
   }
-  return res.json() as Promise<T>;
 }
 
 export const api = {
@@ -161,10 +198,13 @@ export const api = {
       { method: "POST" }
     ),
   benchmarks: () => fetchJson<BenchmarksResponse>("/api/v1/benchmarks"),
-  templateUrl: () => `${API_BASE}/api/v1/orders/template`,
+  templateUrl: () => sessionUrl("/api/v1/orders/template"),
   exportUrl: (kind: "manifest" | "ledger" | "exceptions" | "orders", plan = "D") =>
-    `${API_BASE}/api/v1/exports/${kind}?plan=${plan}`,
-  simStreamUrl: (intervalMs = 700) => `${API_BASE}/api/v1/sim/stream?interval_ms=${intervalMs}`,
+    sessionUrl(`/api/v1/exports/${kind}?plan=${encodeURIComponent(plan)}`),
+  simStreamUrl: (intervalMs = 700) => {
+    const session = getDemoSessionId();
+    return `${API_BASE}/api/v1/sim/stream?interval_ms=${intervalMs}${session ? `&session_id=${session}` : ""}`;
+  },
   simState: () => fetchJson<SimulationStateResponse>("/api/v1/sim/state"),
   simControl: (payload: {
     action: "start" | "pause" | "resume" | "reset" | "next_event" | "set_speed" | "tick";
@@ -269,5 +309,5 @@ export const api = {
     ),
   realTemplateUrl: (
     kind: "orders" | "historical_attempts" | "riders" | "delivery_outcomes"
-  ) => `${API_BASE}/api/v1/templates/${kind}`,
+  ) => sessionUrl(`/api/v1/templates/${kind}`),
 };

@@ -71,6 +71,8 @@ app.py                 Preserved standalone Streamlit prototype
 
 ## Installation & Quick Start (Windows PowerShell)
 
+For Vercel and Render setup, see [DEPLOYMENT.md](DEPLOYMENT.md).
+
 ### 1. Environment Configuration
 
 ```powershell

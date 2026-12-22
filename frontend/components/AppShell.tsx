@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   LayoutDashboard,
   MapPin,
@@ -19,10 +20,11 @@ import {
   RefreshCw,
   AlertTriangle,
   WifiOff,
+  Github,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useHealth, useInvalidateAllRaahi, useScenarios } from "@/hooks/useRaahi";
-import { api } from "@/lib/api";
+import { API_BASE, api } from "@/lib/api";
 import { Badge, Button } from "@/components/ui/primitives";
 
 const NAV_ITEMS = [
@@ -42,10 +44,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const queryClient = useQueryClient();
+  const wasHealthy = useRef(false);
   const isCustomerRoute = pathname?.startsWith("/customer") ?? false;
-  const { data: health, isError: apiError } = useHealth();
+  const { data: health, isError: apiError, isPending: healthPending, refetch: retryHealth } = useHealth();
   const { data: scenarios } = useScenarios();
   const invalidate = useInvalidateAllRaahi();
+
+  useEffect(() => {
+    if (health?.status === "ok" && !wasHealthy.current) {
+      wasHealthy.current = true;
+      void queryClient.invalidateQueries({ predicate: (query) => query.queryKey[0] !== "health" });
+    } else if (apiError) {
+      wasHealthy.current = false;
+    }
+  }, [health?.status, apiError, queryClient]);
 
   if (isCustomerRoute) {
     return <>{children}</>;
@@ -222,19 +235,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Smartphone className="h-3.5 w-3.5" />
               Rider Manifest
             </Link>
+            <a
+              href="https://github.com/sameervarshney03/Raahi"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="View Raahi source code on GitHub"
+              title="View source code"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 hover:border-teal-300 hover:text-teal-700"
+            >
+              <Github className="h-4 w-4" />
+            </a>
           </div>
         </header>
 
-        {apiError && (
-          <div className="mx-4 lg:mx-6 mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>
-              Backend API unreachable at{" "}
-              <code className="font-mono text-xs">
-                {process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000"}
-              </code>
-              . Ensure FastAPI is running or inspect offline fallback details.
+        {(healthPending || apiError) && (
+          <div className="mx-4 lg:mx-6 mt-4 rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex flex-wrap items-center gap-2">
+            {apiError ? <AlertTriangle className="h-4 w-4 shrink-0" /> : <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />}
+            <span className="flex-1 min-w-[180px]">
+              {apiError ? "The Raahi API is unavailable. It may be waking after an idle period." : "Waking the Raahi backend and loading the synthetic demo…"}
+              <span className="sr-only"> API: {API_BASE}</span>
             </span>
+            {apiError && <Button size="sm" variant="outline" onClick={() => void retryHealth()}>Retry connection</Button>}
           </div>
         )}
 
@@ -252,6 +273,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
           {children}
         </main>
+        <footer className="border-t border-slate-200 bg-white px-4 py-5 lg:px-6 text-slate-500">
+          <div className="mx-auto max-w-[1440px] flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between text-xs">
+            <span>© 2026 Raahi — Last-Mile Delivery Optimisation</span>
+            <a href="https://github.com/sameervarshney03/Raahi" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 font-medium hover:text-teal-700">
+              <Github className="h-3.5 w-3.5" /> View Source Code ↗
+            </a>
+          </div>
+          <p className="mx-auto max-w-[1440px] mt-2 text-[11px] leading-relaxed text-slate-400">
+            Built by Sameer Varshney, Gaurav Purohit and Vemula Satya Thadhagath · NIT Hamirpur
+          </p>
+        </footer>
       </div>
     </div>
   );

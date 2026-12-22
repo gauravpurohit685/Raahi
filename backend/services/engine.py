@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import pickle
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -82,7 +85,33 @@ from raahi.live.movement import settle_and_evaluate_simulation
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "raahi.sqlite3"
 DEFAULT_HISTORY_CSV = BASE_DIR / "data" / "demo" / "historical_attempts.csv"
-BENCHMARK_CACHE_JSON = BASE_DIR / "data" / "benchmark_summary.json"
+DEFAULT_MODEL_ARTIFACT = BASE_DIR / "data" / "precomputed" / "risk_seed42.pkl"
+BUNDLED_DEMO_PLANS = BASE_DIR / "data" / "precomputed" / "demo_seed42_plans.json"
+
+
+@lru_cache(maxsize=1)
+def _load_default_risk_bundle() -> RiskModelBundle | None:
+    if not DEFAULT_MODEL_ARTIFACT.exists():
+        return None
+    # The artifact is generated from the repository's synthetic history and must remain trusted.
+    with DEFAULT_MODEL_ARTIFACT.open("rb") as source:
+        bundle = pickle.load(source)
+    if not isinstance(bundle, RiskModelBundle) or not bundle.available:
+        raise RuntimeError("Bundled synthetic risk model is invalid.")
+    return bundle
+
+
+@lru_cache(maxsize=1)
+def _bundled_demo_plan_payloads() -> dict[str, Any] | None:
+    if not BUNDLED_DEMO_PLANS.exists():
+        return None
+    payload = json.loads(BUNDLED_DEMO_PLANS.read_text(encoding="utf-8"))
+    if payload.get("fixture") != "demo60" or payload.get("seed") != 42 or payload.get("routing_provider") != "osrm":
+        raise RuntimeError("Bundled demo plan metadata does not match the default scenario.")
+    plans = payload.get("plans")
+    if not isinstance(plans, dict) or set(plans) != {"A", "B", "C", "D", "S1", "S2", "S3"}:
+        raise RuntimeError("Bundled demo plans are incomplete.")
+    return plans
 
 
 def _settings_signature(settings: ScenarioSettings, orders: list[Order]) -> str:
@@ -101,7 +130,7 @@ def _settings_signature(settings: ScenarioSettings, orders: list[Order]) -> str:
 class RaahiService:
     """Thread-safe backend orchestrator for Raahi API v1."""
 
-    def __init__(self, db_path: Path | str = DEFAULT_DB_PATH) -> None:
+    def __init__(self, db_path: Path | str = DEFAULT_DB_PATH, reset_public_demo: bool = True) -> None:
         self.db_path = Path(db_path)
         self.storage = RaahiStorage(self.db_path)
         self._lock = threading.RLock()
@@ -110,6 +139,8 @@ class RaahiService:
         self._active_job_keys: dict[str, str] = {}
         self._risk_cache: dict[tuple[float | None, float], tuple[RiskModelBundle, dict[str, float]]] = {}
         self._active_sim: SimulationState | None = None
+        if reset_public_demo and os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1":
+            self.storage.reset_demo_state()
         self.ensure_initialized()
 
     def ensure_initialized(self) -> str:
@@ -130,6 +161,12 @@ class RaahiService:
             return self._risk_cache[key]
 
         if prevalence_target is None:
+            if review_threshold == 0.40:
+                bundled = _load_default_risk_bundle()
+                if bundled is not None:
+                    meta = {"target_prevalence": bundled.train_prior_rate, "achieved_prevalence": bundled.train_prior_rate}
+                    self._risk_cache[key] = (bundled, meta)
+                    return bundled, meta
             if DEFAULT_HISTORY_CSV.exists():
                 hist_df = pd.read_csv(DEFAULT_HISTORY_CSV)
             else:
@@ -227,9 +264,22 @@ class RaahiService:
                 src = f"demo_seed{seed}"
 
             bid = batch_id or f"BATCH_{uuid.uuid4().hex[:8].upper()}"
-            settings = ScenarioSettings(solver_seed=seed)
+            settings = ScenarioSettings(
+                solver_seed=seed,
+                routing_provider="osrm" if os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1" and fixture == "demo60" and seed == 42 else "offline_haversine",
+            )
             self.storage.save_batch(bid, bname, orders, settings, source_label=src, set_active=True)
-            plans, _, _ = self._compute_all_plans(orders, settings, contact_count=0)
+            bundled = (
+                _bundled_demo_plan_payloads()
+                if os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1"
+                and os.getenv("RAAHI_BUILD_ASSETS", "0") != "1"
+                and fixture == "demo60" and seed == 42
+                else None
+            )
+            if bundled is not None:
+                plans = {key: deserialize_plan(value) for key, value in bundled.items()}
+            else:
+                plans, _, _ = self._compute_all_plans(orders, settings, contact_count=0)
             self.storage.save_plan_snapshot(
                 batch_id=bid,
                 trigger_reason=f"Loaded {bname}",
@@ -255,6 +305,8 @@ class RaahiService:
                 "detail": f"CSV validation failed with {len(errs)} error(s). Previous valid batch preserved.",
                 "errors": [asdict(e) for e in errs],
             }
+        if len(parsed) > 200:
+            return False, {"detail": "CSV uploads are limited to 200 orders.", "errors": []}
         with self._lock:
             active = self.get_active_context()
             settings = active["settings"]
@@ -327,6 +379,10 @@ class RaahiService:
         if clear_prev:
             updates["failure_prevalence_target"] = None
         new_s = replace(base, **updates)
+        if os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1":
+            from raahi.travel import validate_public_routing_settings
+
+            validate_public_routing_settings(new_s)
         if new_s.shift_end_s <= new_s.shift_start_s:
             raise ValueError("shift_end_s must be strictly after shift_start_s.")
         return new_s
@@ -415,6 +471,9 @@ class RaahiService:
                 existing = self._jobs.get(existing_id)
                 if existing and existing["status"] in ("queued", "running"):
                     return {**existing, "deduplicated": True}
+
+            if os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1" and len(self._active_job_keys) >= 2:
+                raise RuntimeError("Public demo optimisation queue is full.")
 
             job_id = f"JOB_{uuid.uuid4().hex[:10].upper()}"
             job_rec: dict[str, Any] = {
