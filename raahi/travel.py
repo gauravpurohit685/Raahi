@@ -290,6 +290,7 @@ def build_travel_matrix(
     settings: ScenarioSettings,
     generated_date: str | None = None,
     cache_dir: Path | None = None,
+    use_memory_cache: bool = True,
 ) -> TravelMatrix:
     """Build or retrieve cached shared integer travel matrix (metres, seconds) including depot.
 
@@ -321,7 +322,7 @@ def build_travel_matrix(
             osrm_base_url=settings.osrm_base_url,
             osrm_profile=settings.osrm_profile,
         )
-        if osrm_key in _MATRIX_CACHE:
+        if use_memory_cache and osrm_key in _MATRIX_CACHE:
             cached_m = _MATRIX_CACHE[osrm_key]
             cached_m.cache_hit = True
             return cached_m
@@ -332,7 +333,8 @@ def build_travel_matrix(
                 mat_cached, errs = load_local_matrix_json(candidate.read_text(encoding="utf-8"))
                 if mat_cached is not None and not errs:
                     mat_cached.cache_hit = True
-                    _MATRIX_CACHE[osrm_key] = mat_cached
+                    if use_memory_cache:
+                        _MATRIX_CACHE[osrm_key] = mat_cached
                     return mat_cached
 
         try:
@@ -361,7 +363,8 @@ def build_travel_matrix(
             if errs:
                 raise RuntimeError("OSRM matrix reachability check failed: " + "; ".join(errs))
             _save_matrix_cache(cache_file, mat)
-            _MATRIX_CACHE[osrm_key] = mat
+            if use_memory_cache:
+                _MATRIX_CACHE[osrm_key] = mat
             return mat
         except Exception as exc:
             # Graceful fallback to offline Haversine without discarding request
@@ -386,13 +389,14 @@ def build_travel_matrix(
         settings.speed_kmh,
         provider="haversine_detour",
     )
-    if cache_key in _MATRIX_CACHE:
+    if use_memory_cache and cache_key in _MATRIX_CACHE:
         cached_m = _MATRIX_CACHE[cache_key]
         cached_m.cache_hit = True
         return cached_m
 
     mat = _build_offline_haversine_matrix(ordered_locations, settings, generated_date, cache_key)
-    _MATRIX_CACHE[cache_key] = mat
+    if use_memory_cache:
+        _MATRIX_CACHE[cache_key] = mat
     return mat
 
 
@@ -401,6 +405,7 @@ def get_route_geometry(
     settings: ScenarioSettings,
     cache_dir: Path | None = None,
     timeout_s: float = 8.0,
+    use_memory_cache: bool = True,
 ) -> dict[str, Any]:
     """Fetch road-following GeoJSON coordinates via OSRM Route service, or schematic polyline offline."""
     validate_public_routing_settings(settings)
@@ -433,7 +438,7 @@ def get_route_geometry(
         separators=(",", ":"),
     )
     geom_key = hashlib.sha256(payload_key.encode("utf-8")).hexdigest()[:16]
-    if geom_key in _ROUTE_GEOM_CACHE:
+    if use_memory_cache and geom_key in _ROUTE_GEOM_CACHE:
         return {**_ROUTE_GEOM_CACHE[geom_key], "cache_hit": True}
 
     c_dir = cache_dir or DEFAULT_CACHE_DIR
@@ -443,7 +448,8 @@ def get_route_geometry(
             try:
                 cached = json.loads(candidate.read_text(encoding="utf-8"))
                 if cached.get("geometry_source") == "osrm_road" and cached.get("coordinates"):
-                    _ROUTE_GEOM_CACHE[geom_key] = cached
+                    if use_memory_cache:
+                        _ROUTE_GEOM_CACHE[geom_key] = cached
                     return {**cached, "cache_hit": True}
             except (json.JSONDecodeError, AttributeError):
                 pass
@@ -470,7 +476,8 @@ def get_route_geometry(
         }
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(json.dumps(result), encoding="utf-8")
-        _ROUTE_GEOM_CACHE[geom_key] = result
+        if use_memory_cache:
+            _ROUTE_GEOM_CACHE[geom_key] = result
         return result
     except Exception as exc:
         return {

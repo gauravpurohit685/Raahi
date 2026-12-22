@@ -12,6 +12,7 @@ import pandas as pd
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 
+from backend.config import is_csv_upload_allowed, is_public_demo
 from backend.schemas.api import (
     BusinessRoiRequest,
     ConfirmationRequest,
@@ -63,6 +64,7 @@ def health_check(svc: RaahiService = Depends(get_service)) -> dict[str, Any]:
     rb: RiskModelBundle = ctx["risk_bundle"]
     mat = ctx["matrix"]
     st = ctx["snapshot_settings"]
+    source_label = str(ctx["meta"].get("source_label") or "")
     return {
         "status": "ok",
         "active_batch_id": ctx["batch_id"],
@@ -77,6 +79,11 @@ def health_check(svc: RaahiService = Depends(get_service)) -> dict[str, Any]:
         "matrix_source": mat.source,
         "fallback_used": mat.fallback_used,
         "stale_plans": ctx["stale_plans"],
+        "public_demo": is_public_demo(),
+        "csv_uploads_allowed": is_csv_upload_allowed(),
+        "dataset_kind": "custom" if source_label == "csv_upload" else "synthetic",
+        "dataset_name": ctx["meta"].get("batch_name"),
+        "source_label": source_label,
     }
 
 
@@ -114,22 +121,81 @@ def download_orders_template() -> Response:
     )
 
 
+@router.get("/orders/sample")
+def download_sample_orders() -> Response:
+    sample_path = BASE_DIR / "data" / "demo" / "sample_20_orders.csv"
+    if not sample_path.exists():
+        raise HTTPException(status_code=404, detail="Sample 20-order CSV not found.")
+    return Response(
+        content=sample_path.read_bytes(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="raahi_sample_20_orders.csv"'},
+    )
+
+
 @router.post("/orders/upload")
 async def upload_orders_csv(
     file: UploadFile = File(...),
     svc: RaahiService = Depends(get_service),
 ) -> dict[str, Any]:
-    if os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1":
+    if not is_csv_upload_allowed():
         raise HTTPException(status_code=403, detail="Uploads are disabled on the public synthetic demo.")
-    if file.filename and not file.filename.lower().endswith(".csv"):
-        raise HTTPException(status_code=415, detail="Only CSV uploads are supported.")
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=415, detail="Only CSV uploads (.csv) are supported.")
     raw_bytes = await file.read(2 * 1024 * 1024 + 1)
     if len(raw_bytes) > 2 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="CSV upload exceeds the 2 MB limit.")
-    text = raw_bytes.decode("utf-8", errors="replace")
-    ok, payload = svc.upload_csv_batch(file.filename or "uploaded.csv", text)
+    if len(raw_bytes) == 0:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "detail": "Uploaded CSV file is empty.",
+                "errors": [
+                    {
+                        "row_number": None,
+                        "column": "*",
+                        "cause": "CSV file contains 0 bytes.",
+                        "remedy": "Upload a valid UTF-8 CSV file with headers and at least one parcel row.",
+                    }
+                ],
+            },
+        )
+    if b"\x00" in raw_bytes:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "detail": "Uploaded file contains binary NUL bytes and is not valid CSV text.",
+                "errors": [
+                    {
+                        "row_number": None,
+                        "column": "*",
+                        "cause": "File appears to be binary rather than plain UTF-8 CSV text.",
+                        "remedy": "Export your spreadsheet as a plain UTF-8 .csv file.",
+                    }
+                ],
+            },
+        )
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "detail": "Uploaded file is not valid UTF-8 CSV text.",
+                "errors": [
+                    {
+                        "row_number": None,
+                        "column": "*",
+                        "cause": "Invalid UTF-8 byte sequence detected.",
+                        "remedy": "Save the CSV file with UTF-8 encoding and retry.",
+                    }
+                ],
+            },
+        )
+    ok, payload = svc.upload_csv_batch(file.filename, text)
     if not ok:
-        raise HTTPException(status_code=422, detail=payload)
+        status_code = int(payload.pop("status_code", 422))
+        raise HTTPException(status_code=status_code, detail=payload)
     return payload
 
 

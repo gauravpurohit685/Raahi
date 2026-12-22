@@ -46,6 +46,11 @@ export interface HealthResponse {
   matrix_source: string;
   fallback_used: boolean;
   stale_plans: boolean;
+  public_demo?: boolean;
+  csv_uploads_allowed?: boolean;
+  dataset_kind?: "synthetic" | "custom";
+  dataset_name?: string;
+  source_label?: string;
 }
 
 export interface ScenariosResponse {

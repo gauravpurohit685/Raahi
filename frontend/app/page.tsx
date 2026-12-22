@@ -33,7 +33,7 @@ import {
   useSnapshots,
 } from "@/hooks/useRaahi";
 import { api } from "@/lib/api";
-import { formatInr } from "@/lib/utils";
+import { formatInr, formatPct } from "@/lib/utils";
 import { RouteMap } from "@/components/RouteMap";
 import {
   Badge,
@@ -58,7 +58,7 @@ export default function OverviewPage() {
 
   const planD = compare?.plans.find((p) => p.plan_key === "D");
   const sav = compare?.headline_savings_primary;
-  const activeRiders = assignments?.riders.filter((r) => r.stops.length > 0).length ?? 0;
+  const activeRiders = assignments?.riders.filter((r) => r.stops.length > 0).length;
 
   const chartData =
     compare?.plans.map((p) => ({
@@ -72,7 +72,7 @@ export default function OverviewPage() {
   const handleLoadDemo = async () => {
     setBusy(true);
     try {
-      await api.loadDemo("demo60", 42);
+      await api.resetDemo();
       await invalidate();
     } finally {
       setBusy(false);
@@ -87,9 +87,9 @@ export default function OverviewPage() {
           <h1 className="text-xl font-semibold text-slate-900">Dispatch Overview</h1>
           <p className="text-xs text-slate-500 mt-0.5">
             {scenarios?.active_meta.batch_name ?? "Active batch"} · Date:{" "}
-            {scenarios?.active_meta.planning_date ?? "2026-12-15"} · Comparison baseline:{" "}
+            {scenarios?.active_meta.planning_date ?? "—"} · Comparison baseline:{" "}
             <b>S1 (Sequential Time-Aware NN)</b> vs <b>Plan D</b> · Payment:{" "}
-            <b>{compare?.payment_model === "fixed_shift" ? "Fixed Shift" : "Active Route"}</b>
+            <b>{compare ? (compare.payment_model === "fixed_shift" ? "Fixed Shift" : "Active Route") : "—"}</b>
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -109,8 +109,8 @@ export default function OverviewPage() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
         <KpiCard
           label="Total Orders"
-          value={String(planD?.original_count ?? scenarios?.active_meta ? planD?.original_count ?? "—" : "—")}
-          sub={`${planD?.assigned_count ?? 0} assigned · ${planD?.on_time_count ?? 0} on-time`}
+          value={planD ? String(planD.original_count) : "—"}
+          sub={planD ? `${planD.assigned_count} assigned · ${planD.on_time_count} on-time` : "—"}
           icon={<Package className="h-4 w-4" />}
         />
         <KpiCard
@@ -123,7 +123,9 @@ export default function OverviewPage() {
           sub={
             sav?.suppressed
               ? sav.suppression_reason
-              : `${sav?.saving_percent?.toFixed(1) ?? "0.0"}% vs ${compare?.primary_baseline}`
+              : sav && compare && sav.saving_percent != null && Number.isFinite(sav.saving_percent)
+                ? `${sav.saving_percent.toFixed(1)}% vs ${compare.primary_baseline}`
+                : "—"
           }
           tone={
             sav?.suppressed
@@ -145,21 +147,21 @@ export default function OverviewPage() {
         />
         <KpiCard
           label="High-Risk Parcels"
-          value={String(risk?.high_risk_count ?? 0)}
-          sub={`Threshold ≥ ${Math.round((risk?.review_threshold ?? 0.4) * 100)}% · ${risk?.expected_failures ?? 0} exp. fail`}
+          value={risk ? String(risk.high_risk_count) : "—"}
+          sub={risk ? `Threshold ≥ ${Math.round(risk.review_threshold * 100)}% · ${risk.expected_failures} exp. fail` : "—"}
           tone={(risk?.high_risk_count ?? 0) > 0 ? "amber" : "default"}
           icon={<ShieldAlert className="h-4 w-4" />}
         />
         <KpiCard
           label="Assigned Riders"
-          value={`${activeRiders} / ${assignments?.riders.length ?? 4}`}
-          sub={`${planD?.total_km ?? 0} km · ${planD?.total_paid_minutes ?? 0} route min`}
+          value={assignments ? `${activeRiders} / ${assignments.riders.length}` : "—"}
+          sub={planD ? `${planD.total_km} km · ${planD.total_paid_minutes} route min` : "—"}
           icon={<Users className="h-4 w-4" />}
         />
         <KpiCard
           label="Consolidated Visits"
-          value={`${consolidation?.resulting_visits ?? 0} stops`}
-          sub={`${consolidation?.shared_visit_count ?? 0} shared gates · ${consolidation?.total_entry_saved_min ?? 0}m saved`}
+          value={consolidation ? `${consolidation.resulting_visits} stops` : "—"}
+          sub={consolidation ? `${consolidation.shared_visit_count} shared gates · ${consolidation.total_entry_saved_min}m saved` : "—"}
           tone="teal"
           icon={<Layers className="h-4 w-4" />}
         />
@@ -251,7 +253,7 @@ export default function OverviewPage() {
                         {q.rider_id} · {q.current_eta_ist} IST
                       </td>
                       <td className="px-3 py-2 text-right font-medium text-amber-700 tabular-nums">
-                        {(q.current_prob * 100).toFixed(1)}%
+                        {formatPct(q.current_prob)}
                       </td>
                       <td className="px-3 py-2 text-slate-700">
                         {q.suggested_slot ? `${q.suggested_slot} (${q.suggested_window_ist})` : "None"}
@@ -261,7 +263,10 @@ export default function OverviewPage() {
                       </td>
                     </tr>
                   ))}
-                  {(!risk?.review_queue || risk.review_queue.length === 0) && (
+                  {!risk && (
+                    <tr><td colSpan={5} className="px-3 py-4 text-center text-slate-500">Loading risk review…</td></tr>
+                  )}
+                  {risk && risk.review_queue.length === 0 && (
                     <tr>
                       <td colSpan={5} className="px-3 py-4 text-center text-slate-500">
                         No orders flagged for slot review.
@@ -302,6 +307,7 @@ export default function OverviewPage() {
                       <td className="px-3 py-2 text-slate-500">{s.created_at_ist}</td>
                     </tr>
                   ))}
+                  {!snapshots && <tr><td colSpan={4} className="px-3 py-4 text-center text-slate-500">Loading snapshots…</td></tr>}
                 </tbody>
               </table>
             </div>

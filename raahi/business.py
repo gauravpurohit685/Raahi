@@ -59,6 +59,7 @@ def compute_business_roi(
     benchmark_s1_d_saving_per_order_rs: float,
     benchmark_s1_cost_per_order_rs: float,
     benchmark_fail_pct: float,
+    is_custom_upload: bool = False,
 ) -> dict[str, Any]:
     """Compute transparent Business ROI metrics with explicit assumption sources and zero/negative guards."""
     preset_adoption, realization_factor, preset_note = _scenario_multiplier(req.scenario_preset)
@@ -70,10 +71,15 @@ def compute_business_roi(
         raw_saving_per_ord = (current_s1_cost_rs - current_d_cost_rs) / max(1, current_order_count)
         base_fail_pct = current_s1_fail_pct
         base_retry = req.retry_cost_rs if req.retry_cost_rs is not None else current_retry_cost_rs
-        src_label = (
-            f"Current Active Synthetic Scenario (S1 vs Plan D under {current_payment_model} billing, n={current_order_count})"
-        )
-        is_synthetic = True
+        if is_custom_upload:
+            src_label = (
+                f"Current Active Session Uploaded CSV (S1 vs Plan D under {current_payment_model} billing, n={current_order_count}; unverified upload)"
+            )
+        else:
+            src_label = (
+                f"Current Active Synthetic Scenario (S1 vs Plan D under {current_payment_model} billing, n={current_order_count})"
+            )
+        is_synthetic = not is_custom_upload
     elif req.source_mode == "historical_benchmark":
         base_cost_per_ord = benchmark_s1_cost_per_order_rs
         raw_saving_per_ord = benchmark_s1_d_saving_per_order_rs
@@ -198,8 +204,13 @@ def compute_business_roi(
         "scenario_preset": req.scenario_preset,
         "is_synthetic_projection": is_synthetic,
         "disclaimer": (
-            "Projections derived from synthetic Bengaluru benchmarks (or custom user rates). "
-            "Savings are scenario estimates, not guaranteed contractual financial outcomes."
+            "Projections derived from your temporary session CSV upload (unverified scenario estimates, "
+            "not verified real-world data or guaranteed financial outcomes)."
+            if is_custom_upload and req.source_mode == "current_scenario"
+            else (
+                "Projections derived from synthetic Bengaluru benchmarks (or custom user rates). "
+                "Savings are scenario estimates, not guaranteed contractual financial outcomes."
+            )
         ),
         "selected": selected_metrics,
         "scenarios": scenarios_comparison,

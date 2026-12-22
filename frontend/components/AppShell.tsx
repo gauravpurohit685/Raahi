@@ -1,9 +1,8 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useQueryClient } from "@tanstack/react-query";
 import {
   LayoutDashboard,
   MapPin,
@@ -44,21 +43,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const queryClient = useQueryClient();
-  const wasHealthy = useRef(false);
   const isCustomerRoute = pathname?.startsWith("/customer") ?? false;
-  const { data: health, isError: apiError, isPending: healthPending, refetch: retryHealth } = useHealth();
+  const { data: health, isError: apiError, isPending: healthPending, isFetching: healthFetching, error: healthError, refetch: retryHealth } = useHealth();
   const { data: scenarios } = useScenarios();
   const invalidate = useInvalidateAllRaahi();
 
   useEffect(() => {
-    if (health?.status === "ok" && !wasHealthy.current) {
-      wasHealthy.current = true;
-      void queryClient.invalidateQueries({ predicate: (query) => query.queryKey[0] !== "health" });
-    } else if (apiError) {
-      wasHealthy.current = false;
-    }
-  }, [health?.status, apiError, queryClient]);
+    const checkAfterFailure = () => { if (!healthFetching) void retryHealth(); };
+    window.addEventListener("raahi-api-unavailable", checkAfterFailure);
+    return () => window.removeEventListener("raahi-api-unavailable", checkAfterFailure);
+  }, [healthFetching, retryHealth]);
 
   if (isCustomerRoute) {
     return <>{children}</>;
@@ -74,6 +68,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const isCustomDataset =
+    health?.dataset_kind === "custom" || scenarios?.active_meta.source_label === "csv_upload";
+  const activeOrderCount = health?.order_count ?? 60;
+  const datasetBadgeText = isCustomDataset
+    ? `Custom Dataset · ${activeOrderCount} orders · IST`
+    : `Synthetic Data · ${activeOrderCount} orders · IST`;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
       {/* Desktop Deep Navy Sidebar */}
@@ -84,7 +85,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <div>
             <div className="text-sm font-semibold tracking-tight text-white">Raahi Dispatch</div>
-            <div className="text-[11px] text-slate-400">Bengaluru Hub · Synthetic</div>
+            <div className="text-[11px] text-slate-400">
+              {isCustomDataset ? "Bengaluru Hub · Custom CSV" : "Bengaluru Hub · Synthetic"}
+            </div>
           </div>
         </div>
 
@@ -130,7 +133,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </span>
           </div>
           <div className="text-[11px] text-slate-500 pt-1">
-            All metrics in INR &amp; IST. Synthetic seed-42 data.
+            {isCustomDataset
+              ? "All metrics in INR & IST. Temporary session CSV."
+              : "All metrics in INR & IST. Synthetic seed-42 data."}
           </div>
         </div>
       </aside>
@@ -197,7 +202,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <span className="text-sm font-semibold text-slate-900 truncate">
                   {scenarios?.active_meta.batch_name ?? "HSR Layout Hub"}
                 </span>
-                <Badge variant="teal">SYNTHETIC DATA · IST</Badge>
+                <Badge
+                  variant={isCustomDataset ? "amber" : "teal"}
+                  data-testid="dataset-badge"
+                >
+                  {datasetBadgeText}
+                </Badge>
                 {health?.routing_mode === "osrm_live" && (
                   <Badge variant="teal">Real-Road Live · OSRM</Badge>
                 )}
@@ -252,10 +262,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="mx-4 lg:mx-6 mt-4 rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex flex-wrap items-center gap-2">
             {apiError ? <AlertTriangle className="h-4 w-4 shrink-0" /> : <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />}
             <span className="flex-1 min-w-[180px]">
-              {apiError ? "The Raahi API is unavailable. It may be waking after an idle period." : "Waking the Raahi backend and loading the synthetic demo…"}
+              {apiError && !healthFetching ? `The Raahi API is unavailable. ${healthError?.message ?? "It may be waking after an idle period."}` : "Waking the Raahi backend and loading the synthetic demo…"}
               <span className="sr-only"> API: {API_BASE}</span>
             </span>
-            {apiError && <Button size="sm" variant="outline" onClick={() => void retryHealth()}>Retry connection</Button>}
+            {apiError && <Button size="sm" variant="outline" disabled={healthFetching} onClick={() => void retryHealth()}>Retry connection</Button>}
           </div>
         )}
 

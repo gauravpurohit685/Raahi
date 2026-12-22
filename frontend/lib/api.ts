@@ -25,6 +25,7 @@ import type {
 export const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL?.trim().replace(/\/+$/, "") ||
   (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:8000");
 
+let lastUnavailableSignal = 0;
 let memorySessionId: string | undefined;
 function getDemoSessionId(): string | undefined {
   if (typeof window === "undefined") return undefined;
@@ -89,6 +90,10 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     return await res.json() as T;
   } catch (error) {
     if (error instanceof ApiError) throw error;
+    if (path !== "/api/v1/health" && typeof window !== "undefined" && Date.now() - lastUnavailableSignal > 60_000) {
+      lastUnavailableSignal = Date.now();
+      window.dispatchEvent(new Event("raahi-api-unavailable"));
+    }
     throw new ApiError(
       error instanceof DOMException && error.name === "AbortError"
         ? "The API timed out while waking or processing this request. Please retry."
@@ -111,7 +116,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ fixture, seed }),
     }),
-  resetDemo: () => fetchJson<{ batch_id: string }>("/api/v1/demo/reset", { method: "POST" }),
+  resetDemo: () => fetchJson<{ batch_id: string; order_count?: number }>("/api/v1/demo/reset", { method: "POST" }),
   uploadOrdersCsv: (file: File) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -199,6 +204,7 @@ export const api = {
     ),
   benchmarks: () => fetchJson<BenchmarksResponse>("/api/v1/benchmarks"),
   templateUrl: () => sessionUrl("/api/v1/orders/template"),
+  sampleCsvUrl: () => sessionUrl("/api/v1/orders/sample"),
   exportUrl: (kind: "manifest" | "ledger" | "exceptions" | "orders", plan = "D") =>
     sessionUrl(`/api/v1/exports/${kind}?plan=${encodeURIComponent(plan)}`),
   simStreamUrl: (intervalMs = 700) => {

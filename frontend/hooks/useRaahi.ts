@@ -12,81 +12,102 @@ export function useHealth() {
   return useQuery({
     queryKey: ["health"],
     queryFn: api.health,
-    retry: 4,
-    retryDelay: (attempt) => Math.min(2_000 * 2 ** attempt, 10_000),
-    refetchInterval: (query) => query.state.data ? false : 15_000,
+    retry: 1,
+    retryDelay: 5_000,
+    staleTime: 60_000,
+    refetchOnWindowFocus: true,
   });
 }
 
+function useApiReady() { const health = useHealth(); return health.isSuccess && !health.isFetching && health.data?.status === "ok"; }
+
 export function useScenarios() {
-  return useQuery({ queryKey: ["scenarios"], queryFn: api.scenarios, retry: 1 });
+  const ready = useApiReady();
+  return useQuery({ queryKey: ["scenarios"], queryFn: api.scenarios, retry: 1, enabled: ready });
 }
 
 export function usePlansCompare(baseline = "S1") {
+  const ready = useApiReady();
   return useQuery({
     queryKey: ["plansCompare", baseline],
     queryFn: () => api.comparePlans(baseline),
     retry: 1,
+    enabled: ready,
   });
 }
 
 export function useRouteGeometry(plan = "D") {
+  const ready = useApiReady();
   return useQuery({
     queryKey: ["routeGeometry", plan],
     queryFn: () => api.routeGeometry(plan),
     retry: 1,
+    enabled: ready,
   });
 }
 
 export function useRiderAssignments(plan = "D", riderId = "all") {
+  const ready = useApiReady();
   return useQuery({
     queryKey: ["riderAssignments", plan, riderId],
     queryFn: () => api.riderAssignments(plan, riderId),
     retry: 1,
+    enabled: ready,
   });
 }
 
 export function useConsolidation(plan = "D") {
+  const ready = useApiReady();
   return useQuery({
     queryKey: ["consolidation", plan],
     queryFn: () => api.consolidation(plan),
     retry: 1,
+    enabled: ready,
   });
 }
 
 export function useRiskPredictions(plan = "D") {
+  const ready = useApiReady();
   return useQuery({
     queryKey: ["riskPredictions", plan],
     queryFn: () => api.riskPredictions(plan),
     retry: 1,
+    enabled: ready,
   });
 }
 
 export function useCostBreakdown(plan = "D") {
+  const ready = useApiReady();
   return useQuery({
     queryKey: ["costBreakdown", plan],
     queryFn: () => api.costBreakdown(plan),
     retry: 1,
+    enabled: ready,
   });
 }
 
 export function useSnapshots() {
-  return useQuery({ queryKey: ["snapshots"], queryFn: api.snapshots, retry: 1 });
+  const ready = useApiReady();
+  return useQuery({ queryKey: ["snapshots"], queryFn: api.snapshots, retry: 1, enabled: ready });
 }
 
 export function useRiderOutcomes() {
-  return useQuery({ queryKey: ["riderOutcomes"], queryFn: api.riderOutcomes, retry: 1 });
+  const ready = useApiReady();
+  return useQuery({ queryKey: ["riderOutcomes"], queryFn: api.riderOutcomes, retry: 1, enabled: ready });
 }
 
 export function useBenchmarks() {
-  return useQuery({ queryKey: ["benchmarks"], queryFn: api.benchmarks, retry: 1 });
+  const ready = useApiReady();
+  return useQuery({ queryKey: ["benchmarks"], queryFn: api.benchmarks, retry: 1, enabled: ready });
 }
 
 export function useSimState(pollWhenRunning = true) {
+  const ready = useApiReady();
   return useQuery({
     queryKey: ["simState"],
     queryFn: api.simState,
     retry: 1,
+    enabled: ready,
     refetchInterval: (q) => {
       if (!pollWhenRunning) return false;
       const st = q.state.data?.status;
@@ -96,21 +117,26 @@ export function useSimState(pollWhenRunning = true) {
 }
 
 export function useCustomerTokens() {
-  return useQuery({ queryKey: ["customerTokens"], queryFn: api.customerTokens, retry: 1 });
+  const ready = useApiReady();
+  return useQuery({ queryKey: ["customerTokens"], queryFn: api.customerTokens, retry: 1, enabled: ready });
 }
 
 export function useDemoMode() {
-  return useQuery({ queryKey: ["demoMode"], queryFn: api.demoModeState, retry: 1 });
+  const ready = useApiReady();
+  return useQuery({ queryKey: ["demoMode"], queryFn: api.demoModeState, retry: 1, enabled: ready });
 }
 
 export function useBusinessRoi() {
-  return useQuery({ queryKey: ["businessRoi"], queryFn: api.businessRoiDefault, retry: 1 });
+  const ready = useApiReady();
+  return useQuery({ queryKey: ["businessRoi"], queryFn: api.businessRoiDefault, retry: 1, enabled: ready });
 }
 
 export function useGeoAnalytics(plan = "D", riderId = "all", minSampleSize = 3) {
+  const ready = useApiReady();
   return useQuery({
     queryKey: ["geoAnalytics", plan, riderId, minSampleSize],
     queryFn: () => api.geoAnalytics(plan, riderId, minSampleSize),
     retry: 1,
+    enabled: ready,
   });
 }

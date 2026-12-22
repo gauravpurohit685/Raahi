@@ -2,7 +2,8 @@
 
 Raahi currently ships with deterministic synthetic data (`seed=42`, Bengaluru HSR Hub) for offline prototyping and verification. **Synthetic data is never labeled as real-world data.** To operate Raahi on anonymised operational logistics data, prepare CSV files conforming strictly to the schemas below.
 
-Downloadable templates are located in `data/templates/` and via `/api/v1/templates/{orders|historical_attempts|riders|delivery_outcomes}`:
+Downloadable templates and a 20-order synthetic Bengaluru test file are located in `data/templates/`, `data/demo/`, and via `/api/v1/orders/sample` or `/api/v1/templates/{orders|historical_attempts|riders|delivery_outcomes}`:
+- [sample_20_orders.csv](data/demo/sample_20_orders.csv) (20 validated synthetic Bengaluru orders for controlled upload demos)
 - [orders_template.csv](data/templates/orders_template.csv)
 - [historical_attempts_template.csv](data/templates/historical_attempts_template.csv)
 - [riders_template.csv](data/templates/riders_template.csv)

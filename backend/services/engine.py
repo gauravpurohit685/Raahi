@@ -16,6 +16,8 @@ from typing import Any
 
 import pandas as pd
 
+from backend.config import is_public_demo
+
 from raahi.benchmarks import (
     run_baseline_clarke_wright_cvrp,
     run_baseline_geo_clustering,
@@ -130,8 +132,14 @@ def _settings_signature(settings: ScenarioSettings, orders: list[Order]) -> str:
 class RaahiService:
     """Thread-safe backend orchestrator for Raahi API v1."""
 
-    def __init__(self, db_path: Path | str = DEFAULT_DB_PATH, reset_public_demo: bool = True) -> None:
+    def __init__(
+        self,
+        db_path: Path | str = DEFAULT_DB_PATH,
+        reset_public_demo: bool = True,
+        cache_dir: Path | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.storage = RaahiStorage(self.db_path)
         self._lock = threading.RLock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="raahi-opt")
@@ -139,9 +147,21 @@ class RaahiService:
         self._active_job_keys: dict[str, str] = {}
         self._risk_cache: dict[tuple[float | None, float], tuple[RiskModelBundle, dict[str, float]]] = {}
         self._active_sim: SimulationState | None = None
-        if reset_public_demo and os.getenv("RAAHI_PUBLIC_DEMO", "0") == "1":
+        if reset_public_demo and is_public_demo():
             self.storage.reset_demo_state()
         self.ensure_initialized()
+
+    def close(self) -> None:
+        """Release worker threads and transient in-memory state when a session expires or shuts down."""
+        with self._lock:
+            self._active_sim = None
+            self._jobs.clear()
+            self._active_job_keys.clear()
+            self._risk_cache.clear()
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def _use_global_travel_cache(self) -> bool:
+        return self.cache_dir is None
 
     def ensure_initialized(self) -> str:
         with self._lock:
@@ -191,7 +211,13 @@ class RaahiService:
         eff_orders = calibrate_orders_for_prevalence(orders, settings.failure_prevalence_target, seed=42)
         if progress_cb:
             progress_cb(15, f"Building travel matrix ({settings.routing_provider})")
-        matrix = build_travel_matrix(eff_orders, settings, generated_date=eff_orders[0].date)
+        matrix = build_travel_matrix(
+            eff_orders,
+            settings,
+            generated_date=eff_orders[0].date,
+            cache_dir=self.cache_dir,
+            use_memory_cache=self._use_global_travel_cache(),
+        )
 
         if progress_cb:
             progress_cb(30, "Loading/evaluating risk model")
@@ -296,40 +322,124 @@ class RaahiService:
             self.storage.reset_demo_state()
             self._active_job_keys.clear()
             self._active_sim = None
+            if self.cache_dir is not None and self.cache_dir.exists():
+                for item in self.cache_dir.iterdir():
+                    if item.is_file():
+                        item.unlink(missing_ok=True)
             return self.load_demo_batch(fixture="demo60", seed=42, batch_id="DEMO_SEED42")
 
     def upload_csv_batch(self, filename: str, csv_text: str) -> tuple[bool, dict[str, Any]]:
+        safe_name = Path(filename or "uploaded.csv").name or "uploaded.csv"
         parsed, errs = parse_orders_csv_text(csv_text)
         if errs:
             return False, {
+                "status_code": 422,
                 "detail": f"CSV validation failed with {len(errs)} error(s). Previous valid batch preserved.",
                 "errors": [asdict(e) for e in errs],
             }
         if len(parsed) > 200:
-            return False, {"detail": "CSV uploads are limited to 200 orders.", "errors": []}
+            return False, {
+                "status_code": 422,
+                "detail": "CSV uploads are limited to 200 orders.",
+                "errors": [
+                    {
+                        "row_number": None,
+                        "column": "*",
+                        "cause": f"Uploaded CSV contains {len(parsed)} orders (maximum allowed is 200).",
+                        "remedy": "Split the batch into 200 or fewer orders per upload.",
+                    }
+                ],
+            }
+
         with self._lock:
+            running_jobs = [
+                j["job_id"] for j in self._jobs.values() if j.get("status") in ("queued", "running")
+            ]
+            if running_jobs:
+                return False, {
+                    "status_code": 409,
+                    "detail": "Another optimisation job is currently running. Please wait for it to finish before uploading a new dataset.",
+                    "active_job_id": running_jobs[0],
+                    "errors": [],
+                }
+            if is_public_demo() and len(self._active_job_keys) >= 2:
+                return False, {
+                    "status_code": 429,
+                    "detail": "Public demo optimisation queue is full. Please retry shortly.",
+                    "errors": [],
+                }
             active = self.get_active_context()
             settings = active["settings"]
             bid = f"CSV_{uuid.uuid4().hex[:8].upper()}"
-            self.storage.save_batch(bid, filename or "Uploaded CSV", parsed, settings, source_label="csv_upload", set_active=True)
-            plans, _, _ = self._compute_all_plans(parsed, settings, contact_count=0)
-            snap_id, ver = self.storage.save_plan_snapshot(
-                batch_id=bid,
-                trigger_reason=f"CSV upload ({filename})",
-                settings=settings,
-                orders=parsed,
-                plans=plans,
-                contact_count=0,
-            )
-            self._active_sim = None
-            dq_report = build_upload_data_quality_report(parsed, filename or "uploaded.csv")
-            return True, {
+            job_id = f"JOB_{uuid.uuid4().hex[:10].upper()}"
+            job_key = f"upload:{_settings_signature(settings, parsed)}"
+            job_rec: dict[str, Any] = {
+                "job_id": job_id,
                 "batch_id": bid,
-                "order_count": len(parsed),
-                "snapshot_id": snap_id,
-                "version_num": ver,
-                "data_quality_report": dq_report,
+                "status": "running",
+                "progress_pct": 10,
+                "stage": "Optimising uploaded batch",
+                "snapshot_id": None,
+                "version_num": None,
+                "error": None,
+                "created_at_ist": now_ist_iso(),
+                "deduplicated": False,
             }
+            self._jobs[job_id] = job_rec
+            self._active_job_keys[job_key] = job_id
+
+        def _run_upload_opt() -> tuple[dict[str, PlanResult], TravelMatrix, RiskModelBundle]:
+            return self._compute_all_plans(parsed, settings, contact_count=0)
+
+        try:
+            future = self._executor.submit(_run_upload_opt)
+            plans, _, _ = future.result()
+            with self._lock:
+                self.storage.save_batch(
+                    bid,
+                    safe_name,
+                    parsed,
+                    settings,
+                    source_label="csv_upload",
+                    set_active=True,
+                )
+                snap_id, ver = self.storage.save_plan_snapshot(
+                    batch_id=bid,
+                    trigger_reason=f"CSV upload ({safe_name})",
+                    settings=settings,
+                    orders=parsed,
+                    plans=plans,
+                    contact_count=0,
+                )
+                self._jobs[job_id]["status"] = "completed"
+                self._jobs[job_id]["progress_pct"] = 100
+                self._jobs[job_id]["stage"] = "Completed"
+                self._jobs[job_id]["snapshot_id"] = snap_id
+                self._jobs[job_id]["version_num"] = ver
+                self._active_sim = None
+                dq_report = build_upload_data_quality_report(parsed, safe_name)
+                return True, {
+                    "batch_id": bid,
+                    "order_count": len(parsed),
+                    "snapshot_id": snap_id,
+                    "version_num": ver,
+                    "job_id": job_id,
+                    "data_quality_report": dq_report,
+                }
+        except Exception as exc:
+            with self._lock:
+                self._jobs[job_id]["status"] = "failed"
+                self._jobs[job_id]["stage"] = "Failed"
+                self._jobs[job_id]["error"] = str(exc)
+            return False, {
+                "status_code": 422,
+                "detail": f"Could not optimise uploaded CSV: {exc}",
+                "errors": [],
+            }
+        finally:
+            with self._lock:
+                if self._active_job_keys.get(job_key) == job_id:
+                    del self._active_job_keys[job_key]
 
     def create_scenario(
         self,
@@ -421,7 +531,13 @@ class RaahiService:
             plans = {k: deserialize_plan(v) for k, v in latest_snap["plans_raw"].items()}
             snap_settings: ScenarioSettings = latest_snap["settings"]
             eff_orders = calibrate_orders_for_prevalence(orders, snap_settings.failure_prevalence_target, seed=42)
-            matrix = build_travel_matrix(eff_orders, snap_settings, generated_date=eff_orders[0].date)
+            matrix = build_travel_matrix(
+                eff_orders,
+                snap_settings,
+                generated_date=eff_orders[0].date,
+                cache_dir=self.cache_dir,
+                use_memory_cache=self._use_global_travel_cache(),
+            )
             rb, prev_meta = self.get_risk_bundle(snap_settings.failure_prevalence_target, snap_settings.review_threshold)
             plans = self._ensure_baselines_in_plans(plans, orders, matrix, snap_settings, rb)
 
@@ -652,7 +768,12 @@ class RaahiService:
             else:
                 waypoints = [(settings.depot_lat, settings.depot_lon)]
 
-            geom = get_route_geometry(waypoints, settings)
+            geom = get_route_geometry(
+                waypoints,
+                settings,
+                cache_dir=self.cache_dir,
+                use_memory_cache=self._use_global_travel_cache(),
+            )
             if geom.get("cache_hit"):
                 any_cache_hit = True
             if geom["fallback_used"]:
@@ -807,7 +928,12 @@ class RaahiService:
             for s in r.stops:
                 wps.append((s.lat, s.lon))
             wps.append((settings.depot_lat, settings.depot_lon))
-            g = get_route_geometry(wps, settings)
+            g = get_route_geometry(
+                wps,
+                settings,
+                cache_dir=self.cache_dir,
+                use_memory_cache=self._use_global_travel_cache(),
+            )
             geoms[r.rider_id] = g["coordinates"]
         return geoms
 
@@ -1089,6 +1215,7 @@ class RaahiService:
                 benchmark_s1_d_saving_per_order_rs=bench_sav_ord,
                 benchmark_s1_cost_per_order_rs=bench_s1_ord,
                 benchmark_fail_pct=bench_fail_pct,
+                is_custom_upload=(ctx["meta"].get("source_label") == "csv_upload"),
             )
 
     def get_geo_analytics(

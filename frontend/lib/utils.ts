@@ -6,7 +6,7 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export function formatInr(value: number | null | undefined, decimals = 2): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return "—";
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   const neg = value < 0;
   const formatted = new Intl.NumberFormat("en-IN", {
     minimumFractionDigits: decimals,
@@ -16,7 +16,7 @@ export function formatInr(value: number | null | undefined, decimals = 2): strin
 }
 
 export function formatPct(value: number | null | undefined, decimals = 1): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return "—";
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   return `${(value * 100).toFixed(decimals)}%`;
 }
 

@@ -2,9 +2,19 @@
 
 import React, { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Upload, Download, Search, AlertCircle, CheckCircle2 } from "lucide-react";
+import {
+  Upload,
+  Download,
+  Search,
+  AlertCircle,
+  CheckCircle2,
+  RotateCcw,
+  FileSpreadsheet,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import { useInvalidateAllRaahi } from "@/hooks/useRaahi";
+import { useHealth, useInvalidateAllRaahi } from "@/hooks/useRaahi";
 import type { DataQualityReport, OrderItem } from "@/types/raahi";
 import {
   Badge,
@@ -14,6 +24,71 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/primitives";
+
+const MAX_CSV_BYTES = 2 * 1024 * 1024;
+const MAX_CSV_ORDERS = 200;
+
+interface StagedCsvPreview {
+  file: File;
+  headers: string[];
+  previewRows: string[][];
+  totalOrders: number;
+  clientWarning: string | null;
+  clientError: string | null;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function parseCsvPreviewRows(text: string): { headers: string[]; rows: string[][] } {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+  const clean = text.replace(/^\uFEFF/, "");
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"' && clean[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell.trim());
+      cell = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && clean[i + 1] === "\n") i++;
+      row.push(cell.trim());
+      cell = "";
+      if (row.some((v) => v.length > 0)) {
+        rows.push(row);
+      }
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell.trim());
+    if (row.some((v) => v.length > 0)) {
+      rows.push(row);
+    }
+  }
+  if (rows.length === 0) {
+    return { headers: [], rows: [] };
+  }
+  return { headers: rows[0], rows: rows.slice(1) };
+}
 
 export default function OrdersPage() {
   const [search, setSearch] = useState("");
@@ -28,10 +103,18 @@ export default function OrdersPage() {
   const [uploadSuccess, setUploadSuccess] = useState<string>("");
   const [dataQuality, setDataQuality] = useState<DataQualityReport | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [stagedCsv, setStagedCsv] = useState<StagedCsvPreview | null>(null);
+  const [confirmingReset, setConfirmingReset] = useState(false);
+  const [resettingDemo, setResettingDemo] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const invalidate = useInvalidateAllRaahi();
+  const health = useHealth();
 
-  const { data, isLoading } = useQuery({
+  const uploadsAllowed = health.data?.csv_uploads_allowed ?? false;
+  const isCustomDataset = health.data?.dataset_kind === "custom";
+
+  const { data, isPending, isError, error, refetch } = useQuery({
     queryKey: ["orders", search, payment, addressType, highRiskOnly, page],
     queryFn: () =>
       api.orders({
@@ -43,37 +126,144 @@ export default function OrdersPage() {
         page_size: 15,
         plan: "D",
       }),
+    enabled: health.isSuccess && health.data?.status === "ok",
   });
 
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const stageSelectedFile = async (file: File | undefined | null) => {
     if (!file) return;
+    setUploadErrors([]);
+    setUploadSuccess("");
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith(".csv")) {
+      setStagedCsv({
+        file,
+        headers: [],
+        previewRows: [],
+        totalOrders: 0,
+        clientWarning: null,
+        clientError: "Only .csv files are accepted. Download the template or sample CSV for the required schema.",
+      });
+      return;
+    }
+    if (file.size === 0) {
+      setStagedCsv({
+        file,
+        headers: [],
+        previewRows: [],
+        totalOrders: 0,
+        clientWarning: null,
+        clientError: "The selected CSV file is empty (0 bytes).",
+      });
+      return;
+    }
+    if (file.size > MAX_CSV_BYTES) {
+      setStagedCsv({
+        file,
+        headers: [],
+        previewRows: [],
+        totalOrders: 0,
+        clientWarning: null,
+        clientError: `File exceeds the 2 MB public upload limit (${formatBytes(file.size)}).`,
+      });
+      return;
+    }
+
+    const text = await file.text();
+    const { headers, rows } = parseCsvPreviewRows(text);
+    let clientError: string | null = null;
+    let clientWarning: string | null = null;
+
+    if (headers.length === 0 || rows.length === 0) {
+      clientError = "CSV has no data rows. At least 1 valid delivery order row is required.";
+    } else if (rows.length > MAX_CSV_ORDERS) {
+      clientError = `Found ${rows.length} rows, exceeding the maximum ${MAX_CSV_ORDERS} orders per upload.`;
+    } else {
+      clientWarning = "Ready for server-side schema validation and session-isolated optimisation.";
+    }
+
+    setStagedCsv({
+      file,
+      headers,
+      previewRows: rows.slice(0, 5),
+      totalOrders: rows.length,
+      clientWarning,
+      clientError,
+    });
+  };
+
+  const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    await stageSelectedFile(file);
+    if (fileRef.current) fileRef.current.value = "";
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (!uploadsAllowed || uploading) return;
+    const file = e.dataTransfer.files?.[0];
+    await stageSelectedFile(file);
+  };
+
+  const handleConfirmUpload = async () => {
+    if (!stagedCsv || stagedCsv.clientError || uploading) return;
     setUploading(true);
     setUploadErrors([]);
     setUploadSuccess("");
     setDataQuality(null);
     try {
-      const res = await api.uploadOrdersCsv(file);
-      setUploadSuccess(`Imported ${res.order_count} valid orders (Batch ${res.batch_id}, v${res.version_num}).`);
+      const res = await api.uploadOrdersCsv(stagedCsv.file);
+      setUploadSuccess(
+        `Imported ${res.order_count} valid orders into temporary Custom Dataset (${res.batch_id}, v${res.version_num}).`
+      );
       if (res.data_quality_report) {
         setDataQuality(res.data_quality_report);
       }
+      setStagedCsv(null);
       setPage(1);
       await invalidate();
     } catch (err) {
       if (err instanceof ApiError && err.payload && typeof err.payload === "object") {
-        const d = (err.payload as { detail?: { errors?: Array<{ row_number: number | null; column: string; cause: string; remedy: string }> } }).detail;
-        if (d?.errors) {
+        const d = (
+          err.payload as {
+            detail?:
+              | string
+              | {
+                  message?: string;
+                  errors?: Array<{ row_number: number | null; column: string; cause: string; remedy: string }>;
+                };
+          }
+        ).detail;
+        if (typeof d === "object" && d?.errors) {
           setUploadErrors(d.errors);
         } else {
-          setUploadErrors([{ row_number: null, column: "*", cause: err.message, remedy: "Check CSV format." }]);
+          const msg = typeof d === "string" ? d : d?.message ?? err.message;
+          setUploadErrors([{ row_number: null, column: "*", cause: msg, remedy: "Check CSV limits, rate limits, or job status." }]);
         }
       } else {
         setUploadErrors([{ row_number: null, column: "*", cause: "Upload failed.", remedy: "Verify CSV file." }]);
       }
     } finally {
       setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+
+  const handleResetToDemo = async () => {
+    setResettingDemo(true);
+    setUploadErrors([]);
+    try {
+      await api.resetDemo();
+      setStagedCsv(null);
+      setDataQuality(null);
+      setConfirmingReset(false);
+      setUploadSuccess("Restored the 60-order synthetic Bengaluru demo dataset.");
+      setPage(1);
+      await invalidate();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to reset demo dataset.";
+      setUploadErrors([{ row_number: null, column: "*", cause: msg, remedy: "Try again shortly." }]);
+    } finally {
+      setResettingDemo(false);
     }
   };
 
@@ -85,7 +275,7 @@ export default function OrdersPage() {
         <div>
           <h1 className="text-xl font-semibold text-slate-900">Orders Management</h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Upload daily CSV batches with strict schema validation, search deliveries, and inspect windows.
+            Upload daily CSV batches with strict schema validation, preview rows, and inspect delivery windows.
           </p>
         </div>
 
@@ -94,7 +284,7 @@ export default function OrdersPage() {
             ref={fileRef}
             type="file"
             accept=".csv,text/csv"
-            onChange={handleUpload}
+            onChange={handleFileInputChange}
             className="hidden"
             data-testid="csv-file-input"
           />
@@ -102,15 +292,22 @@ export default function OrdersPage() {
             size="sm"
             variant="primary"
             onClick={() => fileRef.current?.click()}
-            disabled={uploading}
+            disabled={!uploadsAllowed || uploading}
+            data-testid="browse-csv-button"
           >
             <Upload className="h-3.5 w-3.5" />
-            {uploading ? "Validating..." : "Upload Orders CSV"}
+            {uploading ? "Validating & Optimising..." : "Browse CSV"}
           </Button>
           <a href={api.templateUrl()} download>
             <Button size="sm" variant="outline">
               <Download className="h-3.5 w-3.5" />
               CSV Template
+            </Button>
+          </a>
+          <a href={api.sampleCsvUrl()} download="sample_20_orders.csv" data-testid="download-sample-csv">
+            <Button size="sm" variant="outline">
+              <Download className="h-3.5 w-3.5" />
+              Sample CSV (20 Orders)
             </Button>
           </a>
           <a href={api.exportUrl("orders", "D")} download>
@@ -119,8 +316,192 @@ export default function OrdersPage() {
               Export Active CSV
             </Button>
           </a>
+          {isCustomDataset && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setConfirmingReset(true)}
+              disabled={resettingDemo}
+              data-testid="reset-demo-dataset-btn"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset to Demo Dataset
+            </Button>
+          )}
         </div>
       </div>
+
+      {/* Confirmation Banner for Resetting Demo Dataset */}
+      {confirmingReset && (
+        <div
+          className="rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+          data-testid="reset-demo-confirm-bar"
+        >
+          <span>
+            Restore the 60-order synthetic Bengaluru demo dataset and discard your temporary session upload?
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={handleResetToDemo}
+              disabled={resettingDemo}
+              data-testid="confirm-reset-demo-btn"
+            >
+              {resettingDemo ? "Restoring..." : "Confirm Reset"}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setConfirmingReset(false)}
+              disabled={resettingDemo}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Controlled Session Upload Dropzone & Privacy Notice */}
+      <Card>
+        <CardContent className="p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                Use synthetic or anonymised data only. Uploaded orders are temporary and limited to your current session.
+              </span>
+            </div>
+            <span className="text-[11px] font-medium text-amber-800">
+              Max 2 MB · Max 200 orders · 5 uploads/min
+            </span>
+          </div>
+
+          {!health.isPending && !uploadsAllowed ? (
+            <div className="rounded-md border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+              CSV upload is currently disabled on this deployment (`RAAHI_ALLOW_CSV_UPLOADS` is off). You can still download the templates or explore the synthetic demo.
+            </div>
+          ) : (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (uploadsAllowed && !uploading) setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDrop}
+              data-testid="csv-dropzone"
+              className={`rounded-md border-2 border-dashed px-4 py-4 text-center transition-colors ${
+                dragging
+                  ? "border-teal-600 bg-teal-50/60"
+                  : "border-slate-300 bg-slate-50/50 hover:border-slate-400"
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-3 text-xs text-slate-600">
+                <FileSpreadsheet className="h-5 w-5 text-teal-700 shrink-0" />
+                <span>
+                  Drag and drop a Bengaluru dispatch `.csv` file here, or{" "}
+                  <button
+                    type="button"
+                    onClick={() => fileRef.current?.click()}
+                    disabled={!uploadsAllowed || uploading}
+                    className="font-semibold text-teal-700 underline underline-offset-2 hover:text-teal-800"
+                  >
+                    browse from your computer
+                  </button>
+                  . Need a quick test? Download the{" "}
+                  <a
+                    href={api.sampleCsvUrl()}
+                    download="sample_20_orders.csv"
+                    className="font-semibold text-teal-700 underline underline-offset-2 hover:text-teal-800"
+                  >
+                    20-order sample CSV
+                  </a>
+                  .
+                </span>
+              </div>
+            </div>
+          )}
+
+          {stagedCsv && (
+            <div
+              className="rounded-md border border-slate-200 bg-white p-3 space-y-3"
+              data-testid="staged-csv-preview"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold text-slate-900">{stagedCsv.file.name}</span>
+                  <Badge variant="neutral">{formatBytes(stagedCsv.file.size)}</Badge>
+                  <Badge variant={stagedCsv.clientError ? "red" : "teal"}>
+                    {stagedCsv.totalOrders} orders detected
+                  </Badge>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={handleConfirmUpload}
+                    disabled={Boolean(stagedCsv.clientError) || uploading}
+                    data-testid="confirm-upload-btn"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    {uploading ? "Uploading & Optimising..." : "Confirm Upload"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setStagedCsv(null)}
+                    disabled={uploading}
+                    data-testid="cancel-upload-btn"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+
+              {stagedCsv.clientError ? (
+                <div className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                  {stagedCsv.clientError}
+                </div>
+              ) : (
+                stagedCsv.clientWarning && (
+                  <div className="rounded border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs text-teal-900">
+                    {stagedCsv.clientWarning} Showing first {stagedCsv.previewRows.length} of{" "}
+                    {stagedCsv.totalOrders} rows:
+                  </div>
+                )
+              )}
+
+              {stagedCsv.headers.length > 0 && stagedCsv.previewRows.length > 0 && (
+                <div className="overflow-x-auto border border-slate-200 rounded">
+                  <table className="w-full text-[11px] tabular-nums">
+                    <thead className="bg-slate-50 text-slate-700 border-b border-slate-200">
+                      <tr>
+                        {stagedCsv.headers.map((h, i) => (
+                          <th key={i} className="px-2 py-1.5 text-left font-medium whitespace-nowrap">
+                            {h}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {stagedCsv.previewRows.map((row, rIdx) => (
+                        <tr key={rIdx} className="hover:bg-slate-50/70">
+                          {stagedCsv.headers.map((_, cIdx) => (
+                            <td key={cIdx} className="px-2 py-1 text-slate-700 whitespace-nowrap font-mono">
+                              {row[cIdx] ?? ""}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Real-World Dataset Schema Templates Strip */}
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 bg-white border border-slate-200 rounded-md px-3 py-2">
@@ -277,23 +658,23 @@ export default function OrdersPage() {
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         <Card className="xl:col-span-8">
           <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle>Active Orders ({data?.total ?? 0})</CardTitle>
+            <CardTitle>Active Orders ({data ? data.total : "—"})</CardTitle>
             <div className="flex items-center gap-2 text-xs text-slate-600">
               <Button
                 size="sm"
                 variant="outline"
-                disabled={page <= 1}
+                disabled={!data || page <= 1}
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
               >
                 Prev
               </Button>
               <span>
-                Page {page} / {totalPages}
+                {data ? `Page ${page} / ${totalPages}` : `Loading page ${page}…`}
               </span>
               <Button
                 size="sm"
                 variant="outline"
-                disabled={page >= totalPages}
+                disabled={!data || page >= totalPages}
                 onClick={() => setPage((p) => p + 1)}
               >
                 Next
@@ -316,12 +697,15 @@ export default function OrdersPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {isLoading && (
+                  {isPending && (
                     <tr>
                       <td colSpan={8} className="px-3 py-6 text-center text-slate-500">
                         Loading orders...
                       </td>
                     </tr>
+                  )}
+                  {isError && (
+                    <tr><td colSpan={8} className="px-3 py-6 text-center text-amber-800">{error?.message ?? "Orders are temporarily unavailable."} <button type="button" className="underline" onClick={() => void refetch()}>Retry</button></td></tr>
                   )}
                   {(data?.items ?? []).map((o) => (
                     <tr

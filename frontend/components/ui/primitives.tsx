@@ -64,7 +64,8 @@ export function Badge({
   variant = "neutral",
   className,
   children,
-}: {
+  ...props
+}: React.HTMLAttributes<HTMLSpanElement> & {
   variant?: "neutral" | "teal" | "amber" | "red" | "navy" | "emerald";
   className?: string;
   children: React.ReactNode;
@@ -84,6 +85,7 @@ export function Badge({
         styles[variant],
         className
       )}
+      {...props}
     >
       {children}
     </span>

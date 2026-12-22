@@ -4,28 +4,42 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { AlertTriangle, Layers, Loader2 } from "lucide-react";
-import type {
-  GeoAnalyticsResponse,
-  GeoLayerType,
-  LiveRiderTelemetry,
-  RiderAssignment,
-  RouteGeometryResponse,
-  SimulationStateResponse,
-} from "@/types/raahi";
+import type { LiveRiderTelemetry } from "@/types/raahi";
 import { formatInr, getRiderColor } from "@/lib/utils";
 import { Badge } from "@/components/ui/primitives";
+import { SchematicRouteMap, type SchematicRouteMapProps } from "@/components/SchematicRouteMap";
 
-interface RouteMapProps {
-  geometry?: RouteGeometryResponse;
-  assignments?: RiderAssignment[];
-  selectedRider?: string;
-  highlightOrderId?: string;
-  heightClass?: string;
-  onSelectStop?: (riderId: string, visitId: string) => void;
-  liveSim?: SimulationStateResponse;
-  onSelectRider?: (riderId: string) => void;
-  geoData?: GeoAnalyticsResponse;
-  geoLayer?: GeoLayerType;
+type RouteMapProps = SchematicRouteMapProps;
+
+let webglUnavailable = false;
+
+function canUseWebGL(): boolean {
+  if (webglUnavailable) return false;
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl2") ?? canvas.getContext("webgl");
+    if (!gl) return false;
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class MapErrorBoundary extends React.Component<{ children: React.ReactNode; fallback: React.ReactNode; onFailure: () => void }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch() { this.props.onFailure(); }
+  render() { return this.state.failed ? this.props.fallback : this.props.children; }
+}
+
+export function RouteMap(props: RouteMapProps) {
+  const [webglReady, setWebglReady] = useState<boolean | null>(null);
+  const fail = React.useCallback(() => { webglUnavailable = true; setWebglReady(false); }, []);
+  useEffect(() => { setWebglReady(canUseWebGL()); }, []);
+  if (webglReady === null) return <div className={`rounded-lg border border-slate-200 bg-slate-100 ${props.heightClass ?? "h-[430px]"}`} aria-label="Loading route map" />;
+  if (!webglReady) return <SchematicRouteMap {...props} />;
+  return <MapErrorBoundary fallback={<SchematicRouteMap {...props} />} onFailure={fail}><WebGLRouteMap {...props} onMapFailure={fail} /></MapErrorBoundary>;
 }
 
 type BasemapMode = "voyager" | "positron" | "dark-matter" | "offline";
@@ -112,7 +126,7 @@ function enforceLayerOrder(map: maplibregl.Map): void {
   }
 }
 
-export function RouteMap({
+function WebGLRouteMap({
   geometry,
   assignments = [],
   selectedRider = "all",
@@ -123,7 +137,8 @@ export function RouteMap({
   onSelectRider,
   geoData,
   geoLayer = "none",
-}: RouteMapProps) {
+  onMapFailure,
+}: RouteMapProps & { onMapFailure: () => void }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const staticMarkersRef = useRef<maplibregl.Marker[]>([]);
@@ -181,15 +196,29 @@ export function RouteMap({
     const depot = liveSim?.depot ?? geometry?.depot;
     const center: [number, number] = depot ? [depot.lon, depot.lat] : [77.6389, 12.9116];
 
-    const map = new maplibregl.Map({
-      container: containerRef.current,
-      style: activeStyle,
-      center,
-      zoom: 13.2,
-      attributionControl: false,
-    });
-    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
-    mapRef.current = map;
+    let map: maplibregl.Map;
+    let canvas: HTMLCanvasElement;
+    try {
+      map = new maplibregl.Map({
+        container: containerRef.current,
+        style: activeStyle,
+        center,
+        zoom: 13.2,
+        attributionControl: false,
+      });
+      map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+      canvas = map.getCanvas();
+      mapRef.current = map;
+    } catch {
+      onMapFailure();
+      return;
+    }
+
+    const handleContextLoss = (event: Event) => { event.preventDefault(); onMapFailure(); };
+    const handleContextCreationError = () => onMapFailure();
+    canvas.addEventListener("webglcontextlost", handleContextLoss);
+    canvas.addEventListener("webglcontextcreationerror", handleContextCreationError);
+    canvas.dataset.raahiContextGuard = "ready";
 
     const handleStyleReady = () => {
       styleApplyingRef.current = false;
@@ -206,10 +235,14 @@ export function RouteMap({
       setTilesLoading(false);
     };
     const handleError = (e: maplibregl.ErrorEvent & { sourceId?: string }) => {
-      if (e.sourceId?.startsWith("raahi-")) return;
       const errObj = e.error as { status?: number; message?: string } | undefined;
       const status = errObj?.status;
-      const msg = errObj?.message ?? "";
+      const msg = errObj?.message ?? String(e.error ?? "");
+      if (/webgl|gl context|gl_vendor|gl_renderer|context lost|could not create.*context|failed to initialize/i.test(msg)) {
+        onMapFailure();
+        return;
+      }
+      if (e.sourceId?.startsWith("raahi-")) return;
       const isAuthError =
         status === 401 ||
         status === 403 ||
@@ -231,6 +264,9 @@ export function RouteMap({
     map.on("error", handleError);
 
     return () => {
+      canvas.removeEventListener("webglcontextlost", handleContextLoss);
+      canvas.removeEventListener("webglcontextcreationerror", handleContextCreationError);
+      delete canvas.dataset.raahiContextGuard;
       map.off("load", handleStyleReady);
       map.off("style.load", handleStyleReady);
       map.off("dataloading", handleDataLoading);
@@ -241,7 +277,7 @@ export function RouteMap({
       Object.values(riderMarkersRef.current).forEach((m) => m.remove());
       riderMarkersRef.current = {};
       fittedLiveRef.current = false;
-      map.remove();
+      try { map.remove(); } catch { /* A lost context can make MapLibre cleanup throw. */ }
       mapRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -261,8 +297,8 @@ export function RouteMap({
     } else {
       setTilesLoading(true);
     }
-    map.setStyle(activeStyle);
-  }, [activeStyle, basemapMode, forceOfflineFallback]);
+    try { map.setStyle(activeStyle); } catch { onMapFailure(); }
+  }, [activeStyle, basemapMode, forceOfflineFallback, onMapFailure]);
 
   // STATIC PLAN MODE RENDERER (Overview & Route Planner)
   useEffect(() => {
