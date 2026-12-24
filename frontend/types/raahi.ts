@@ -630,6 +630,7 @@ export interface SimulationStateResponse {
   };
   pending_proposal: PendingProposal | null;
   can_restore_previous: boolean;
+  restore_block_reason?: string | null;
   timeline: SimTimelineEvent[];
   customer_requests: Array<{
     request_id: string;
