@@ -7,6 +7,7 @@ import copy
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
@@ -167,9 +168,13 @@ def test_completed_order_immutability_capacity_handover_and_reconciliation(tmp_p
     if prop["handover_orders"]:
         assert sum(rs.transfer_cost_rs for rs in state.rider_states.values()) > 0
 
-    # Restore previous plan must preserve delivered_before immutably!
-    restored = restore_previous_plan(state)
-    assert restored["status"] == "restored"
+    # An accepted physical handover must not be undone by restoring a route.
+    if prop["handover_orders"]:
+        with pytest.raises(ValueError, match="handover"):
+            restore_previous_plan(state)
+    else:
+        restored = restore_previous_plan(state)
+        assert restored["status"] == "restored"
     for oid in delivered_before:
         assert state.order_states[oid].status == "delivered"
 

@@ -1,13 +1,15 @@
 from dataclasses import replace
 
-from raahi.live.disruptions import accept_pending_proposal, trigger_disruption
+import pytest
+
+from raahi.live.disruptions import accept_pending_proposal, restore_previous_plan, trigger_disruption
 from raahi.live.models import init_simulation_state, serialize_sim_state, deserialize_sim_state
 from raahi.live.movement import settle_and_evaluate_simulation
 from raahi.models import Order, PlanResult, RiderRoute, RouteStop, ScenarioSettings, TravelMatrix
 from raahi.risk import RiskModelBundle
 
 
-def test_partial_breakdown_recovery_keeps_unrescued_custody_and_replans_it():
+def _recovery_fixture():
     settings = ScenarioSettings(num_riders=2)
     start = settings.shift_start_s
     coords = {settings.depot_id: (settings.depot_lat, settings.depot_lon), "E1": (12.92, 77.64)}
@@ -35,6 +37,14 @@ def test_partial_breakdown_recovery_keeps_unrescued_custody_and_replans_it():
     state.sim_time_s = start + 600
     settle_and_evaluate_simulation(state)
     rb = RiskModelBundle(False, "fixture", None, 0.0, settings.review_threshold)
+
+    return state, rb, start
+
+
+def test_partial_breakdown_recovery_keeps_unrescued_custody_and_replans_it():
+    state, rb, start = _recovery_fixture()
+    settings = state.settings
+    tight = next(o for o in state.orders if o.order_id == "P1")
 
     # Breakdown during a scheduled stop: the in-progress parcel is not delivered
     # and is just as eligible for rescue as future stops.
@@ -79,4 +89,54 @@ def test_partial_breakdown_recovery_keeps_unrescued_custody_and_replans_it():
     assert view["metrics"]["stranded_retry_exposure_rs"] == settings.retry_cost_rs
     assert state.order_states["P1"].assigned_rider == "R1"
     assert state.order_states["P1"].transferred_from_rider is None
+    assert state.order_states["P0"].completed_at_s == start + 480
+
+
+def test_restore_cannot_undo_handover_or_erase_costs():
+    state, rb, start = _recovery_fixture()
+    proposal = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    accept_pending_proposal(state, proposal["proposal_id"])
+    state = deserialize_sim_state(serialize_sim_state(state))
+    before = serialize_sim_state(state)
+    assert state.order_states["P2"].assigned_rider == "R2"
+    assert state.rider_states["R2"].transfer_cost_rs > 0
+
+    with pytest.raises(ValueError, match="handover"):
+        restore_previous_plan(state)
+
+    assert serialize_sim_state(state) == before
+    view = settle_and_evaluate_simulation(state)
+    assert view["stranded_order_ids"] == ["P1"]
+    assert state.order_states["P2"].assigned_rider == "R2"
+    assert state.order_states["P0"].completed_at_s == start + 480
+    assert not view["can_restore_previous"]
+    assert "handover" in view["restore_block_reason"]
+
+
+@pytest.mark.parametrize("advance", [False, True])
+def test_restore_route_only_change_before_execution_or_block_after_advance(advance):
+    state, rb, start = _recovery_fixture()
+    # Only R1 is available, and this event changes no route ownership.
+    state.rider_states["R2"].available = False
+    old_plan = serialize_sim_state(state)["active_plan"]
+    proposal = trigger_disruption(state, rb, "traffic_congestion",
+                                  {"area": "no-matching-area", "multiplier": 1.1, "duration_min": 30})["proposal"]
+    accepted = accept_pending_proposal(state, proposal["proposal_id"])["simulation"]
+    assert not proposal["handover_orders"]
+    assert accepted["can_restore_previous"]
+    if advance:
+        state.sim_time_s += 1
+        before = serialize_sim_state(state)
+        with pytest.raises(ValueError, match="clock"):
+            restore_previous_plan(state)
+        assert serialize_sim_state(state) == before
+        view = settle_and_evaluate_simulation(state)
+        assert not view["can_restore_previous"]
+        assert "clock" in view["restore_block_reason"]
+    else:
+        result = restore_previous_plan(state)
+        assert result["status"] == "restored"
+        assert serialize_sim_state(state)["active_plan"] == old_plan
+        assert not result["simulation"]["can_restore_previous"]
+        assert result["simulation"]["restore_block_reason"] is None
     assert state.order_states["P0"].completed_at_s == start + 480
