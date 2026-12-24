@@ -243,10 +243,18 @@ def append_timeline_event(
     return ev
 
 
+def require_clock_advance_allowed(state: SimulationState) -> None:
+    """Prevent manual time progression while a route decision is outstanding."""
+    if state.pending_proposal is not None:
+        raise ValueError("Simulation clock is held while a route proposal is pending. Accept or reject it first.")
+
+
 def advance_clock_wall(state: SimulationState, now_mono: float | None = None) -> int:
     """Advance simulation clock using wall-clock elapsed delta * speed when running."""
     now = time.monotonic() if now_mono is None else now_mono
-    if state.status != "running":
+    if state.status != "running" or state.pending_proposal is not None:
+        # Freeze the execution horizon while a proposal is reviewed, without
+        # changing the user's running/paused intent or accumulating elapsed time.
         state.last_tick_mono = now
         return 0
     dt_wall = max(0.0, now - state.last_tick_mono)

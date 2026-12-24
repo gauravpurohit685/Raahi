@@ -1089,6 +1089,8 @@ def evaluate_disruption_and_propose(
         "proposal_id": proposal_id,
         "status": "pending",
         "created_at_ist": seconds_to_ist(t_now),
+        "created_at_s": t_now,
+        "created_disruption_count": state.disruption_count,
         "trigger_event": trigger_event,
         "affected_target": affected_target,
         "scenario_a": sum_a,

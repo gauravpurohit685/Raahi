@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -479,6 +480,13 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
     if proposal_id and prop["proposal_id"] != proposal_id:
         raise ValueError(f"Proposal '{proposal_id}' does not match active pending proposal '{prop['proposal_id']}'.")
 
+    # Exact timestamps are required; minute-formatted display strings cannot
+    # establish whether a proposal is still valid at the execution horizon.
+    if prop.get("created_at_s") is None or prop.get("created_disruption_count") is None:
+        raise ValueError("Proposal timestamp or version cannot be verified. Reject it and compute a fresh proposal.")
+    if prop["created_at_s"] != state.sim_time_s or prop["created_disruption_count"] != state.disruption_count:
+        raise ValueError("This proposal is stale. Reject it and compute a fresh proposal from the current simulation.")
+
     # Save rollback snapshot BEFORE applying Scenario C (preserving completed delivery timestamps cleanly!)
     state.history_snapshots.append(
         {
@@ -520,6 +528,7 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
     # Clear old stored route geometries for re-routed riders so schematic/OSRM cleanly reflects updated sequence
     state.route_geometries = {}
     state.pending_proposal = None
+    state.last_tick_mono = time.monotonic()
 
     append_timeline_event(
         state,
@@ -544,6 +553,7 @@ def reject_pending_proposal(state: SimulationState, proposal_id: str | None = No
         raise ValueError(f"Proposal '{proposal_id}' mismatch.")
 
     state.pending_proposal = None
+    state.last_tick_mono = time.monotonic()
     stranded = sorted(stranded_order_ids(state))
     append_timeline_event(
         state,
