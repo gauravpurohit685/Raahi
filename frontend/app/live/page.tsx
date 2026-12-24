@@ -263,6 +263,8 @@ export default function LiveOperationsPage() {
 
   const pendingOrderOptions = (custTokens?.tokens ?? []).filter((t) => t.status === "pending");
   const prop = sim?.pending_proposal ?? null;
+  const clockHeld = prop !== null;
+  const staleProposal = !!prop && (prop.created_at_s !== sim?.sim_time_s || prop.created_disruption_count == null);
   const latestDecision =
     prop?.explanation ??
     (sim?.timeline.find((ev) => ev.details && "explanation" in ev.details)?.details
@@ -284,8 +286,8 @@ export default function LiveOperationsPage() {
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold text-slate-900">Live Operations &amp; Simulation</h1>
-            <Badge variant={sim?.status === "running" ? "teal" : sim?.status === "completed" ? "neutral" : "amber"}>
-              <Clock className="h-3 w-3" /> {sim?.sim_time_ist ?? "09:55"} IST · {sim?.status?.toUpperCase() ?? "IDLE"}
+            <Badge variant={clockHeld ? "amber" : sim?.status === "running" ? "teal" : sim?.status === "completed" ? "neutral" : "amber"}>
+              <Clock className="h-3 w-3" /> {sim?.sim_time_ist ?? "09:55"} IST · {clockHeld ? "AWAITING DECISION" : (sim?.status?.toUpperCase() ?? "IDLE")}
             </Badge>
             <Badge variant="neutral">ID: {sim?.sim_id ?? "—"}</Badge>
           </div>
@@ -296,7 +298,7 @@ export default function LiveOperationsPage() {
 
         <div className="flex flex-wrap items-center gap-1.5">
           {(sim?.status === "idle" || sim?.status === "completed") && (
-            <Button size="sm" variant="primary" onClick={() => runControl("start")} disabled={busy}>
+            <Button size="sm" variant="primary" onClick={() => runControl("start")} disabled={busy || clockHeld}>
               <Play className="h-3.5 w-3.5" /> Start
             </Button>
           )}
@@ -306,11 +308,11 @@ export default function LiveOperationsPage() {
             </Button>
           )}
           {sim?.status === "paused" && (
-            <Button size="sm" variant="primary" onClick={() => runControl("resume")} disabled={busy}>
+            <Button size="sm" variant="primary" onClick={() => runControl("resume")} disabled={busy || clockHeld}>
               <Play className="h-3.5 w-3.5" /> Resume
             </Button>
           )}
-          <Button size="sm" variant="outline" onClick={() => runControl("next_event")} disabled={busy}>
+          <Button size="sm" variant="outline" onClick={() => runControl("next_event")} disabled={busy || clockHeld}>
             <StepForward className="h-3.5 w-3.5" /> Next Event
           </Button>
           <Button size="sm" variant="outline" onClick={() => runControl("reset")} disabled={busy}>
@@ -378,7 +380,7 @@ export default function LiveOperationsPage() {
                   key={s.step}
                   type="button"
                   onClick={() => handleDemoStep(s.step)}
-                  disabled={busy}
+                  disabled={busy || (clockHeld && (s.step === 6 || s.step === 12))}
                   className={`text-left rounded-md border p-2 text-xs transition-colors cursor-pointer ${
                     demoMode.current_step === s.step
                       ? "border-teal-600 bg-white shadow-xs ring-1 ring-teal-500"
@@ -394,6 +396,14 @@ export default function LiveOperationsPage() {
             })}
           </CardContent>
         </Card>
+      )}
+
+      {clockHeld && (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" role="status">
+          {staleProposal
+            ? "This proposal is stale or cannot be verified. Reject it before computing a fresh proposal."
+            : "Simulation time is held while this proposal is reviewed. Accept or reject it to continue."}
+        </p>
       )}
 
       {/* KPI Metrics Strip */}
@@ -970,7 +980,7 @@ export default function LiveOperationsPage() {
                     size="sm"
                     variant="primary"
                     onClick={() => handleProposalAction("accept")}
-                    disabled={busy}
+                    disabled={busy || staleProposal}
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" /> Accept Revised Plan
                   </Button>
