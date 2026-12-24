@@ -187,3 +187,57 @@ def test_stale_or_unverifiable_proposal_cannot_change_routes_or_custody(legacy):
     assert state.order_states["P2"].assigned_rider == "R1"
     assert state.pending_proposal is not None
     assert reject_pending_proposal(state, proposal["proposal_id"])["status"] == "rejected"
+
+
+def test_invalid_disruption_does_not_consume_idempotency_key():
+    state, rb, _ = _recovery_fixture()
+    before = serialize_sim_state(state)
+    with pytest.raises(ValueError, match="not found"):
+        trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "missing"}, idempotency_key="retry-me")
+    assert serialize_sim_state(state) == before
+    result = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"}, idempotency_key="retry-me")
+    assert result["accepted"] and not result["deduplicated"]
+    assert not state.rider_states["R1"].available
+    assert state.processed_event_keys == ["retry-me"]
+
+
+def test_optimizer_error_leaves_existing_proposal_and_disruption_state_unchanged(monkeypatch):
+    from raahi.live import disruptions
+
+    state, rb, _ = _recovery_fixture()
+    trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 1.2}, idempotency_key="existing")
+    before = serialize_sim_state(state)
+    original = disruptions.evaluate_disruption_and_propose
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("Optimizer unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(disruptions, "evaluate_disruption_and_propose", fail)
+        with pytest.raises(RuntimeError, match="Optimizer unavailable"):
+            trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"}, idempotency_key="new-event")
+    assert serialize_sim_state(state) == before
+    assert disruptions.evaluate_disruption_and_propose is original
+    result = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"}, idempotency_key="new-event")
+    assert result["accepted"] and not result["deduplicated"]
+    assert state.disruption_count == 2
+    assert not state.rider_states["R1"].available
+
+
+def test_duplicate_disruption_returns_complete_current_view_without_reapplying():
+    state, rb, _ = _recovery_fixture()
+    params = {"area": "all", "multiplier": 1.2}
+    result = trigger_disruption(state, rb, "traffic_congestion", params, idempotency_key="traffic-1")
+    state = deserialize_sim_state(serialize_sim_state(state))
+    before = serialize_sim_state(state)
+    duplicate = trigger_disruption(state, rb, "traffic_congestion", params, idempotency_key="traffic-1")
+    assert duplicate["accepted"] and duplicate["deduplicated"]
+    assert duplicate["simulation"]["pending_proposal"]["proposal_id"] == result["proposal"]["proposal_id"]
+    assert "explanation" in duplicate
+    assert serialize_sim_state(state) == before
+    reject_pending_proposal(state, result["proposal"]["proposal_id"])
+    duplicate = trigger_disruption(state, rb, "traffic_congestion", params, idempotency_key="traffic-1")
+    assert duplicate["deduplicated"] and duplicate["proposal"] is None
+    assert duplicate["simulation"]["pending_proposal"] is None
+    assert state.disruption_count == 1
+    assert len(state.traffic_multipliers) == 1
