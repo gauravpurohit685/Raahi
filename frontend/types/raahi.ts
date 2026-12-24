@@ -609,6 +609,8 @@ export interface SimulationStateResponse {
     failed_deliveries: number;
     cancelled_orders: number;
     unassigned_orders: number;
+    stranded_orders: number;
+    stranded_retry_exposure_rs: number;
     delayed_deliveries: number;
     active_riders: number;
     total_riders: number;
@@ -618,6 +620,7 @@ export interface SimulationStateResponse {
     incurred_retry_rs: number;
     contact_cost_rs: number;
   };
+  stranded_order_ids: string[];
   riders: LiveRiderTelemetry[];
   stop_markers: LiveStopMarker[];
   active_disruptions: {
