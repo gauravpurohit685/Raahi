@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event
-from raahi.live.movement import settle_and_evaluate_simulation
+from raahi.live.movement import settle_and_evaluate_simulation, stranded_order_ids
 from raahi.live.replanning import (
     _extend_matrix_with_virtual_nodes,
     evaluate_disruption_and_propose,
@@ -523,12 +523,16 @@ def reject_pending_proposal(state: SimulationState, proposal_id: str | None = No
         raise ValueError(f"Proposal '{proposal_id}' mismatch.")
 
     state.pending_proposal = None
+    stranded = sorted(stranded_order_ids(state))
     append_timeline_event(
         state,
         event_type="proposal_rejected",
         title=f"Rejected Proposal ({prop['trigger_event']})",
-        summary=f"Dispatcher rejected proposed route update {prop['proposal_id']}; continuing current plan.",
-        details={"proposal_id": prop["proposal_id"]},
+        summary=(
+            f"Dispatcher rejected proposed route update {prop['proposal_id']}; continuing current plan."
+            + (f" {len(stranded)} parcel(s) remain stranded and require recovery." if stranded else "")
+        ),
+        details={"proposal_id": prop["proposal_id"], "stranded_orders": stranded},
     )
     sim_view = settle_and_evaluate_simulation(state)
     return {"status": "rejected", "proposal_id": prop["proposal_id"], "simulation": sim_view}
