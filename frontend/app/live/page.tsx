@@ -773,18 +773,22 @@ export default function LiveOperationsPage() {
                   <Button type="submit" size="sm" variant="primary" disabled={busy}>
                     Trigger Disruption &amp; Compute Proposal
                   </Button>
-                  {sim?.can_restore_previous && (
+                  {(sim?.can_restore_previous || sim?.restore_block_reason) && (
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
                       onClick={() => handleProposalAction("restore")}
-                      disabled={busy}
+                      disabled={busy || !sim?.can_restore_previous}
+                      title={sim?.restore_block_reason ?? undefined}
                     >
                       <Undo2 className="h-3.5 w-3.5" /> Restore Previous Plan
                     </Button>
                   )}
                 </div>
+                {sim?.restore_block_reason && (
+                  <p className="text-xs text-amber-700" role="status">{sim.restore_block_reason}</p>
+                )}
               </form>
             </CardContent>
           </Card>
