@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from raahi.costs import compute_labour_cost_rs
@@ -116,6 +116,35 @@ def _split_locked_and_open_stops(
                     open_order_ids.append(oid)
 
     return locked_stops, open_order_ids
+
+
+def _offline_rider_stops_and_parcels(
+    state: SimulationState, route: RiderRoute, order_map: dict[str, Order]
+) -> tuple[list[RouteStop], list[str]]:
+    """Keep historical outcomes, but never lock a pending parcel to an offline route.
+
+    A previous accepted plan may have removed its stop entirely. The live order
+    state, not the obsolete schedule, is the authority for outstanding custody.
+    """
+    locked = []
+    for stop in route.stops:
+        settled = tuple(
+            oid for oid in stop.order_ids
+            if oid in state.order_states
+            and state.order_states[oid].status in ("delivered", "failed")
+        )
+        if settled:
+            locked.append(
+                stop if settled == stop.order_ids else replace(
+                    stop, order_ids=settled,
+                    visit_weight_g=sum(order_map[oid].weight_g for oid in settled),
+                )
+            )
+    pending = [
+        oid for oid, ost in state.order_states.items()
+        if ost.status == "pending" and ost.assigned_rider == route.rider_id
+    ]
+    return locked, pending
 
 
 def _replay_suffix_for_rider(
@@ -572,7 +601,10 @@ def evaluate_disruption_and_propose(
 
     for route in state.active_plan.routes:
         rs = state.rider_states[route.rider_id]
-        locked_stops, open_oids = _split_locked_and_open_stops(route, t_now, state.order_states)
+        locked_stops, open_oids = (
+            _split_locked_and_open_stops(route, t_now, state.order_states)
+            if rs.available else _offline_rider_stops_and_parcels(state, route, order_map)
+        )
 
         if not rs.available:
             # Fallback policy for unavailable/broken-down rider: uncompleted parcels are stranded -> full retry charge
@@ -703,7 +735,10 @@ def evaluate_disruption_and_propose(
 
     for route in state.active_plan.routes:
         rs = state.rider_states[route.rider_id]
-        locked_stops, open_oids = _split_locked_and_open_stops(route, t_now, state.order_states)
+        locked_stops, open_oids = (
+            _split_locked_and_open_stops(route, t_now, state.order_states)
+            if rs.available else _offline_rider_stops_and_parcels(state, route, order_map)
+        )
         locked_by_rider[route.rider_id] = locked_stops
         locked_w_by_rider[route.rider_id] = sum(st.visit_weight_g for st in locked_stops)
         ballast_by_rider[route.rider_id] = sum(
@@ -1075,7 +1110,11 @@ def evaluate_disruption_and_propose(
         "explanation": explanation,
         "proposed_plan_serialized": _plan_to_dict(plan_c),
         "rider_transfer_costs": c_new_transfers,
-        "handover_orders": list(handover_req.keys()),
+        "handover_orders": sorted({
+            oid
+            for rid in active_rids
+            for oid in _effective_handovers_for(rid, suffix_by_rider[rid])
+        }),
     }
 
     append_timeline_event(

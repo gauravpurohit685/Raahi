@@ -234,11 +234,19 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
             state.route_geometries.get(route.rider_id),
         )
 
+        # An accepted recovery plan can omit unrescued stops without moving
+        # those parcels. Include live custody in telemetry and physical load.
+        assigned_oids = list(dict.fromkeys(oid for st in route.stops for oid in st.order_ids))
+        assigned_oids.extend(
+            oid for oid in sorted(stranded_ids)
+            if state.order_states[oid].assigned_rider == route.rider_id
+            and oid not in assigned_oids
+        )
+
         # Calculate remaining weight physically carried on this rider (including cancelled parcels still in bag!)
         pending_load = sum(
             order_map[oid].weight_g
-            for st in route.stops
-            for oid in st.order_ids
+            for oid in assigned_oids
             if oid in order_map
             and oid in state.order_states
             and state.order_states[oid].status in ("pending", "failed")
@@ -295,7 +303,6 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
         projected_dist_m += max(incurred_dist_m, route.total_distance_m) if rs.available else incurred_dist_m
         projected_paid_s += max(incurred_paid_s, route.total_paid_s) if rs.available else incurred_paid_s
 
-        assigned_oids = [oid for st in route.stops for oid in st.order_ids]
         completed_oids = [
             oid for oid in assigned_oids if state.order_states.get(oid) and state.order_states[oid].status == "delivered"
         ]

@@ -144,6 +144,16 @@ def _sync_order_states_to_plan(state: SimulationState, plan: PlanResult) -> None
             ost.eta_s = eta_s
             ost.is_delayed = eta_s > ost.promised_end_s
             ost.failure_prob = p
+        elif (
+            ost.status == "pending"
+            and ost.assigned_rider in state.rider_states
+            and not state.rider_states[ost.assigned_rider].available
+        ):
+            # A parcel omitted by a recovery plan is still physically held by
+            # the offline rider. Removing its planned stop is not a handover.
+            ost.assigned_visit_id = None
+            ost.eta_s = None
+            ost.is_delayed = state.sim_time_s > ost.promised_end_s
         else:
             ost.status = "unassigned"
             ost.assigned_rider = None
@@ -264,13 +274,10 @@ def trigger_disruption(
         rs.status = "broken_down"
         affected = rid
 
-        r_route = next((r for r in state.active_plan.routes if r.rider_id == rid), None)
-        stranded = [
-            oid
-            for st in (r_route.stops if r_route else [])
-            for oid in st.order_ids
-            if oid in state.order_states and state.order_states[oid].status == "pending"
-        ]
+        stranded = sorted(
+            oid for oid in stranded_order_ids(state)
+            if state.order_states[oid].assigned_rider == rid
+        )
         event_extra = {
             "rider_id": rid,
             "breakdown_coords": [round(rs.lat, 5), round(rs.lon, 5)],
@@ -491,9 +498,20 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
         if rid in state.rider_states:
             state.rider_states[rid].transfer_cost_rs += float(tc)
 
+    new_assignments = {
+        oid: route.rider_id
+        for route in new_plan.routes
+        if state.rider_states[route.rider_id].available
+        for stop in route.stops
+        for oid in stop.order_ids
+    }
     for oid in prop.get("handover_orders", []):
-        if oid in state.order_states:
-            state.order_states[oid].transferred_from_rider = state.order_states[oid].assigned_rider
+        ost = state.order_states.get(oid)
+        if (
+            ost and ost.status == "pending" and oid in new_assignments
+            and ost.assigned_rider != new_assignments[oid]
+        ):
+            ost.transferred_from_rider = ost.assigned_rider
 
     _sync_order_states_to_plan(state, new_plan)
     # Clear old stored route geometries for re-routed riders so schematic/OSRM cleanly reflects updated sequence
