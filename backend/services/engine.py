@@ -79,6 +79,7 @@ from raahi.live.models import (
     deserialize_sim_state,
     find_next_event_time,
     init_simulation_state,
+    require_clock_advance_allowed,
     serialize_sim_state,
 )
 from raahi.live.replanning import recalculate_proposal_service_recovery
@@ -1003,6 +1004,9 @@ class RaahiService:
 
             state = self.get_or_init_simulation()
             import time as _time
+
+            if action in ("start", "resume", "tick", "next_event"):
+                require_clock_advance_allowed(state)
 
             if action == "start":
                 if state.status in ("idle", "paused"):
