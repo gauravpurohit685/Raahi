@@ -203,7 +203,10 @@ export default function LiveOperationsPage() {
       } else if (mode === "reject" && sim?.pending_proposal) {
         const r = await api.rejectProposal(sim.pending_proposal.proposal_id);
         applySimResponse(r.simulation);
-        setBanner({ kind: "ok", text: `Rejected proposal ${r.proposal_id}; continuing existing plan.` });
+        const stranded = r.simulation.metrics.stranded_orders ?? 0;
+        setBanner(stranded > 0
+          ? { kind: "err", text: `Proposal rejected. ${stranded} parcels still require recovery.` }
+          : { kind: "ok", text: `Rejected proposal ${r.proposal_id}; continuing existing plan.` });
       } else if (mode === "restore") {
         const r = await api.restoreDisruptionPlan();
         applySimResponse(r.simulation);
@@ -398,7 +401,7 @@ export default function LiveOperationsPage() {
         <KpiCard
           label="Delivery Progress"
           value={`${sim?.metrics.completed_deliveries ?? 0} / ${sim?.metrics.total_orders ?? 0}`}
-          sub={`${sim?.metrics.pending_parcels ?? 0} pending remaining`}
+          sub={`${sim?.metrics.pending_parcels ?? 0} pending · ${sim?.metrics.stranded_orders ?? 0} stranded`}
           tone="teal"
         />
         <KpiCard
@@ -432,10 +435,21 @@ export default function LiveOperationsPage() {
         <KpiCard
           label="Projected Total"
           value={formatInr(sim?.metrics.projected_operating_cost_rs)}
-          sub="Incurred + remaining expected"
+          sub={(sim?.metrics.stranded_orders ?? 0) > 0 ? `Includes ${formatInr(sim?.metrics.stranded_retry_exposure_rs)} stranded retry exposure` : "Incurred + remaining expected"}
           tone="teal"
         />
       </div>
+
+      {(sim?.metrics.stranded_orders ?? 0) > 0 && (
+        <div role="alert" className="flex gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+          <div>
+            <p className="font-semibold">{sim?.metrics.stranded_orders} parcels require recovery</p>
+            <p>Unavailable riders still hold these pending parcels. Their delivery ETAs are suspended until a recovery plan is accepted.</p>
+            <p className="mt-1 text-xs break-words">{sim?.stranded_order_ids?.join(", ")}</p>
+          </div>
+        </div>
+      )}
 
       {/* Main Workspace: Live Animated Map + Disruption Control Centre */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
