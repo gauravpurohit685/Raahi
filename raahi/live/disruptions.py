@@ -169,16 +169,39 @@ def trigger_disruption(
     params: dict[str, Any],
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    """Apply a realistic operational disruption, run Scenario A/B/C analysis, and create a pending proposal."""
+    """Commit a disruption and its recovery proposal together, or neither."""
+    if idempotency_key and idempotency_key in state.processed_event_keys:
+        view = settle_and_evaluate_simulation(state)
+        proposal = state.pending_proposal
+        return {
+            "accepted": True,
+            "deduplicated": True,
+            "message": f"Duplicate event key '{idempotency_key}' ignored cleanly.",
+            "proposal": proposal,
+            "explanation": proposal.get("explanation") if proposal else None,
+            "simulation": view,
+        }
+
+    # Validation, event mutations, and replanning must all succeed before we
+    # publish anything to the live state. The service holds its simulation lock
+    # during this operation; a failed request leaves the existing proposal,
+    # rider custody, costs, and idempotency keys intact for a clean retry.
+    staged = copy.deepcopy(state)
+    result = _apply_disruption(staged, rb, event_type, params)
     if idempotency_key:
-        if idempotency_key in state.processed_event_keys:
-            return {
-                "accepted": True,
-                "deduplicated": True,
-                "message": f"Duplicate event key '{idempotency_key}' ignored cleanly.",
-                "proposal": state.pending_proposal,
-            }
-        state.processed_event_keys.append(idempotency_key)
+        staged.processed_event_keys.append(idempotency_key)
+    # Preserve the identity of the SimulationState held by the service/demo.
+    vars(state).update(vars(staged))
+    return result
+
+
+def _apply_disruption(
+    state: SimulationState,
+    rb: RiskModelBundle,
+    event_type: str,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """Apply an event to an isolated working state and evaluate recovery."""
 
     # First settle current clock state so completed deliveries before now stay strictly frozen
     settle_and_evaluate_simulation(state)
