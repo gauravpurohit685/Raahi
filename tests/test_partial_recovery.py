@@ -1,0 +1,82 @@
+from dataclasses import replace
+
+from raahi.live.disruptions import accept_pending_proposal, trigger_disruption
+from raahi.live.models import init_simulation_state, serialize_sim_state, deserialize_sim_state
+from raahi.live.movement import settle_and_evaluate_simulation
+from raahi.models import Order, PlanResult, RiderRoute, RouteStop, ScenarioSettings, TravelMatrix
+from raahi.risk import RiskModelBundle
+
+
+def test_partial_breakdown_recovery_keeps_unrescued_custody_and_replans_it():
+    settings = ScenarioSettings(num_riders=2)
+    start = settings.shift_start_s
+    coords = {settings.depot_id: (settings.depot_lat, settings.depot_lon), "E1": (12.92, 77.64)}
+    matrix = TravelMatrix(list(coords), coords, [[0, 1000], [1000, 0]], [[0, 180], [180, 0]],
+                          "fixture", "driving", "metres/seconds", "2026-01-01")
+    completed = Order("P0", "2026-01-01", "E1", 12.92, 77.64, 1000,
+                      start, start + 500, "prepaid", "home", 1, 0, 0, "morning")
+    tight = replace(completed, order_id="P1", window_end_s=start + 850)
+    flexible = replace(completed, order_id="P2", window_end_s=start + 3600)
+    first = RouteStop(1, "V0", "E1", ("P0",), completed.lat, completed.lon,
+                      start + 180, 0, start + 180, start + 480, 1000, 180, 2000, 1000,
+                      start, start + 200, start + 500, 0)
+    ongoing = replace(first, sequence=2, visit_id="V1", order_ids=("P1",),
+                      arrival_s=start + 480, service_start_s=start + 480, service_end_s=start + 780,
+                      travel_from_prev_m=0, travel_from_prev_s=0, load_after_g=1000,
+                      latest_start_s=start + 550, effective_window_end_s=start + 850)
+    future = replace(ongoing, sequence=3, visit_id="V2", order_ids=("P2",),
+                     arrival_s=start + 780, service_start_s=start + 780, service_end_s=start + 1080,
+                     load_after_g=0, latest_start_s=start + 3300, effective_window_end_s=start + 3600)
+    route = RiderRoute("R1", [first, ongoing, future], start, start + 1260, 1000, 180,
+                       2000, 360, 0, 900, 1260, 3000, True)
+    idle = RiderRoute("R2", [], start, start, 0, 0, 0, 0, 0, 0, 0, 0, True)
+    plan = PlanResult("D", "Fixture", [route, idle], [], [], True, True, "", 0)
+    state = init_simulation_state("fixture", [completed, tight, flexible], plan, settings, matrix)
+    state.sim_time_s = start + 600
+    settle_and_evaluate_simulation(state)
+    rb = RiskModelBundle(False, "fixture", None, 0.0, settings.review_threshold)
+
+    # Breakdown during a scheduled stop: the in-progress parcel is not delivered
+    # and is just as eligible for rescue as future stops.
+    proposal = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    assert proposal["scenario_b"]["unassigned_orders"] == 2
+    assert proposal["scenario_c"]["unassigned_orders"] == 1
+    assert proposal["handover_orders"] == ["P2"]
+    assert proposal["service_recovery"]["rescued_orders"] == 1
+
+    view = accept_pending_proposal(state, proposal["proposal_id"])["simulation"]
+    assert state.order_states["P0"].completed_at_s == start + 480
+    assert state.order_states["P0"].status == "delivered"
+    assert state.order_states["P1"].status == "pending"
+    assert state.order_states["P1"].assigned_rider == "R1"
+    assert state.order_states["P1"].assigned_visit_id is None
+    assert state.order_states["P1"].transferred_from_rider is None
+    assert state.order_states["P1"].onboard_physical
+    assert state.order_states["P2"].assigned_rider == "R2"
+    assert state.order_states["P2"].transferred_from_rider == "R1"
+    assert view["stranded_order_ids"] == ["P1"]
+    assert view["metrics"]["pending_parcels"] == 2
+    assert view["metrics"]["unassigned_orders"] == 0
+    assert view["metrics"]["stranded_retry_exposure_rs"] == settings.retry_cost_rs
+    r1 = next(r for r in view["riders"] if r["rider_id"] == "R1")
+    assert r1["pending_orders"] == ["P1"]
+    assert r1["remaining_capacity_g"] == settings.rider_capacity_g - tight.weight_g
+    assert not any("P1" in stop.order_ids for route in state.active_plan.routes for stop in route.stops)
+
+    # Even when the old route has disappeared and the promised time has passed,
+    # subsequent replanning must account for the parcel instead of dropping it.
+    state = deserialize_sim_state(serialize_sim_state(state))
+    state.sim_time_s = start + 900
+    later = trigger_disruption(state, rb, "traffic_congestion",
+                               {"area": "HSR", "multiplier": 1.2, "duration_min": 30})["proposal"]
+    assert later["scenario_b"]["unassigned_orders"] == 1
+    assert later["scenario_c"]["unassigned_orders"] == 1
+    assert later["handover_orders"] == []
+    assert any(u["order_id"] == "P1" for u in later["proposed_plan_serialized"]["unassigned"])
+    view = accept_pending_proposal(state, later["proposal_id"])["simulation"]
+    assert view["stranded_order_ids"] == ["P1"]
+    assert view["metrics"]["delayed_deliveries"] >= 1
+    assert view["metrics"]["stranded_retry_exposure_rs"] == settings.retry_cost_rs
+    assert state.order_states["P1"].assigned_rider == "R1"
+    assert state.order_states["P1"].transferred_from_rider is None
+    assert state.order_states["P0"].completed_at_s == start + 480
