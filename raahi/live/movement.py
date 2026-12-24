@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from raahi.costs import compute_labour_cost_rs
-from raahi.live.models import SimulationState, append_timeline_event
+from raahi.live.models import SimulationState, append_timeline_event, previous_plan_restore_block_reason
 from raahi.models import RiderRoute, RouteStop, seconds_to_ist
 from raahi.travel import classify_routing_mode, haversine_metres
 
@@ -451,6 +451,7 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
         2,
     )
 
+    restore_block_reason = previous_plan_restore_block_reason(state)
     mat = state.effective_matrix
     routing_mode = classify_routing_mode(
         settings.routing_provider, mat.is_estimated, mat.fallback_used, mat.cache_hit
@@ -501,7 +502,8 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
             "broken_riders": [rid for rid, rs in state.rider_states.items() if not rs.available],
         },
         "pending_proposal": state.pending_proposal,
-        "can_restore_previous": len(state.history_snapshots) > 0,
+        "can_restore_previous": bool(state.history_snapshots) and restore_block_reason is None,
+        "restore_block_reason": restore_block_reason,
         "timeline": state.timeline,
         "customer_requests": state.customer_requests,
         "demo_mode_step": state.demo_mode_step,

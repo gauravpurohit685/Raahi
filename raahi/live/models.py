@@ -98,6 +98,32 @@ class SimulationState:
     event_seq: int = 0
 
 
+def previous_plan_restore_block_reason(state: SimulationState) -> str | None:
+    """Return why the latest route-only checkpoint cannot safely be restored.
+
+    A checkpoint is not a physical-world snapshot: handovers, elapsed time,
+    and newly recorded disruptions cannot be undone by replaying old stops.
+    """
+    if not state.history_snapshots:
+        return None
+    snap = state.history_snapshots[-1]
+    previous_costs = snap.get("rider_transfer_costs", {})
+    if any(
+        abs(rs.transfer_cost_rs - float(previous_costs.get(rid, 0.0))) > 1e-6
+        for rid, rs in state.rider_states.items()
+    ):
+        return "Cannot restore after a parcel handover; the current custody and transfer costs must be preserved. Compute a new route proposal."
+    if "saved_at_s" not in snap or "disruption_count" not in snap:
+        return "This older checkpoint cannot be verified safely. Compute a new route proposal."
+    if state.sim_time_s != snap["saved_at_s"]:
+        return "Cannot restore after the simulation clock has advanced. Compute a new route proposal from the current positions."
+    if state.disruption_count != snap["disruption_count"] or state.pending_proposal is not None:
+        return "Cannot restore while a newer disruption or proposal exists. Resolve the current proposal first."
+    if any(rs.available != snap.get("rider_availability", {}).get(rid) for rid, rs in state.rider_states.items()):
+        return "Cannot restore after rider availability has changed. Compute a new route proposal."
+    return None
+
+
 def init_simulation_state(
     batch_id: str,
     orders: list[Order],

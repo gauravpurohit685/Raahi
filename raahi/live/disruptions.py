@@ -6,7 +6,7 @@ import copy
 from dataclasses import replace
 from typing import Any
 
-from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event
+from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event, previous_plan_restore_block_reason
 from raahi.live.movement import settle_and_evaluate_simulation, stranded_order_ids
 from raahi.live.replanning import (
     _extend_matrix_with_virtual_nodes,
@@ -484,6 +484,9 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
         {
             "snapshot_tag": f"BEFORE_{prop['proposal_id']}",
             "saved_at_ist": seconds_to_ist(state.sim_time_s),
+            "saved_at_s": state.sim_time_s,
+            "disruption_count": state.disruption_count,
+            "rider_availability": {rid: rs.available for rid, rs in state.rider_states.items()},
             "trigger_event": prop["trigger_event"],
             "active_plan": _serialize_plan(state.active_plan),
             "rider_transfer_costs": {rid: rs.transfer_cost_rs for rid, rs in state.rider_states.items()},
@@ -557,16 +560,18 @@ def reject_pending_proposal(state: SimulationState, proposal_id: str | None = No
 
 
 def restore_previous_plan(state: SimulationState) -> dict[str, Any]:
-    """Restore previous accepted plan without rewriting any completed or failed delivery history."""
+    """Restore a route-only checkpoint when doing so cannot undo live execution."""
     if not state.history_snapshots:
         raise ValueError("No previous plan snapshot available to restore.")
+    block_reason = previous_plan_restore_block_reason(state)
+    if block_reason:
+        raise ValueError(block_reason)
 
-    snap = state.history_snapshots.pop()
+    snap = state.history_snapshots[-1]
     restored = deserialize_plan(snap["active_plan"])
+    state.history_snapshots.pop()
     state.active_plan = restored
-    for rid, tc in snap.get("rider_transfer_costs", {}).items():
-        if rid in state.rider_states:
-            state.rider_states[rid].transfer_cost_rs = float(tc)
+    # Incurred costs are an execution ledger, never a rollback target.
 
     # IMPORTANT: Only pending ETAs are restored; completed/failed/cancelled statuses stay untouched!
     _sync_order_states_to_plan(state, restored)
