@@ -291,6 +291,11 @@ def test_api_customer_token_isolation_concurrency_and_demo_mode(tmp_path: Path) 
         assert d6.status_code == 200
         d8 = client.post("/api/v1/demo-mode/step", json={"step": 8})
         assert d8.status_code == 200 and d8.json()["simulation"]["pending_proposal"] is not None
+        held_time = d8.json()["simulation"]["sim_time_s"]
+        for action in ("tick", "next_event", "resume"):
+            blocked = client.post("/api/v1/sim/control", json={"action": action})
+            assert blocked.status_code == 400
+        assert client.get("/api/v1/sim/state").json()["sim_time_s"] == held_time
         d10 = client.post("/api/v1/demo-mode/step", json={"step": 10})
         assert d10.status_code == 200 and d10.json()["simulation"]["pending_proposal"] is None
         d_rst = client.post("/api/v1/demo-mode/reset")

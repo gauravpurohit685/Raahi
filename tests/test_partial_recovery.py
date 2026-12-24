@@ -2,8 +2,9 @@ from dataclasses import replace
 
 import pytest
 
-from raahi.live.disruptions import accept_pending_proposal, restore_previous_plan, trigger_disruption
-from raahi.live.models import init_simulation_state, serialize_sim_state, deserialize_sim_state
+from raahi.live.disruptions import accept_pending_proposal, reject_pending_proposal, restore_previous_plan, trigger_disruption
+from raahi.live.models import advance_clock_wall, init_simulation_state, serialize_sim_state, deserialize_sim_state, require_clock_advance_allowed
+from raahi.live.demo_mode import execute_demo_step
 from raahi.live.movement import settle_and_evaluate_simulation
 from raahi.models import Order, PlanResult, RiderRoute, RouteStop, ScenarioSettings, TravelMatrix
 from raahi.risk import RiskModelBundle
@@ -140,3 +141,49 @@ def test_restore_route_only_change_before_execution_or_block_after_advance(advan
         assert not result["simulation"]["can_restore_previous"]
         assert result["simulation"]["restore_block_reason"] is None
     assert state.order_states["P0"].completed_at_s == start + 480
+
+
+@pytest.mark.parametrize("decision", ["accept", "reject"])
+def test_pending_proposal_holds_running_clock_and_resumes_without_time_jump(decision):
+    state, rb, _ = _recovery_fixture()
+    state.status = "running"
+    proposal = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    proposed_at = state.sim_time_s
+    assert proposal["created_at_s"] == proposed_at
+    with pytest.raises(ValueError, match="clock is held"):
+        require_clock_advance_allowed(state)
+    for step in (6, 12):
+        with pytest.raises(ValueError, match="clock is held"):
+            execute_demo_step(None, state, rb, step)
+    state.last_tick_mono = 100.0
+    for wall_time in (104.0, 109.5, 120.0):
+        assert advance_clock_wall(state, now_mono=wall_time) == 0
+        assert state.sim_time_s == proposed_at
+    state = deserialize_sim_state(serialize_sim_state(state))
+    assert advance_clock_wall(state, now_mono=state.last_tick_mono + 4) == 0
+    if decision == "accept":
+        accept_pending_proposal(state, proposal["proposal_id"])
+    else:
+        reject_pending_proposal(state, proposal["proposal_id"])
+    assert state.pending_proposal is None
+    require_clock_advance_allowed(state)
+    assert state.status == "running"
+    assert advance_clock_wall(state, now_mono=state.last_tick_mono + 1) == state.speed
+    assert state.sim_time_s == proposed_at + state.speed
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_stale_or_unverifiable_proposal_cannot_change_routes_or_custody(legacy):
+    state, rb, _ = _recovery_fixture()
+    proposal = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    if legacy:
+        proposal.pop("created_at_s", None)
+    else:
+        state.sim_time_s += 1
+    before = serialize_sim_state(state)
+    with pytest.raises(ValueError, match="stale|timestamp"):
+        accept_pending_proposal(state, proposal["proposal_id"])
+    assert serialize_sim_state(state) == before
+    assert state.order_states["P2"].assigned_rider == "R1"
+    assert state.pending_proposal is not None
+    assert reject_pending_proposal(state, proposal["proposal_id"])["status"] == "rejected"
