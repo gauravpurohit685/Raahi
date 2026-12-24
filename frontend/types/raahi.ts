@@ -550,6 +550,8 @@ export interface PendingProposal {
   proposal_id: string;
   status: string;
   created_at_ist: string;
+  created_at_s?: number;
+  created_disruption_count?: number;
   trigger_event: string;
   affected_target: string;
   scenario_a: ScenarioCostSummary;
