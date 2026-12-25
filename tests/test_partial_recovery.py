@@ -632,3 +632,93 @@ def test_accept_rejects_overcapacity_even_if_serialized_peak_is_false():
     with pytest.raises(ValueError, match="capacity"):
         accept_pending_proposal(state, proposal["proposal_id"])
     assert serialize_sim_state(state) == before
+
+
+def test_scenario_a_is_frozen_before_failure_cost():
+    state, rb, start = _recovery_fixture()
+    state.sim_time_s = start + 850
+    before = settle_and_evaluate_simulation(state)["metrics"]["projected_operating_cost_rs"]
+    proposal = trigger_disruption(state, rb, "failed_delivery", {"order_id": "P2"})["proposal"]
+    assert proposal["scenario_a"]["total_cost_rs"] == before
+    assert proposal["scenario_b"]["expected_retry_rs"] >= state.settings.retry_cost_rs
+    assert proposal["scenario_a"]["expected_retry_rs"] == 0
+
+
+def test_unresolved_active_parcel_cost_in_live_and_both_scenarios():
+    state, rb, start = _recovery_fixture()
+    state.rider_states["R2"].available = False
+    state.orders = [replace(o, window_end_s=start + 800) if o.order_id == "P2" else o for o in state.orders]
+    prop = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 2})["proposal"]
+    view = accept_pending_proposal(state, prop["proposal_id"])["simulation"]
+    assert view["metrics"]["projected_operating_cost_rs"] == pytest.approx(prop["scenario_c"]["total_cost_rs"])
+    later = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 1.1})["proposal"]
+    assert later["scenario_b"]["unassigned_orders"] == 1
+    assert later["scenario_c"]["unassigned_orders"] == 1
+    assert later["scenario_b"]["unresolved_penalty_rs"] == state.settings.retry_cost_rs
+
+
+def test_recovery_recalculation_updates_retry_breakdown_and_explanation():
+    from raahi.live.replanning import recalculate_proposal_service_recovery
+
+    state, rb, _ = _recovery_fixture()
+    prop = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    updated = recalculate_proposal_service_recovery(prop, 200)
+    for key in ("scenario_b", "scenario_c"):
+        original, scenario = prop[key], updated[key]
+        assert scenario["expected_retry_rs"] == pytest.approx(
+            original["expected_retry_rs"] - original["projected_retry_rs"] + scenario["projected_retry_rs"])
+        assert scenario["total_cost_rs"] == pytest.approx(scenario["immediate_cost_rs"] + scenario["projected_retry_rs"])
+        assert scenario["cost_per_order_rs"] == pytest.approx(round(scenario["total_cost_rs"] / max(1, scenario["assigned_orders"]), 2))
+    assert updated["explanation"]["net_expected_benefit_rs"] == updated["cost_analysis"]["estimated_loss_avoided_rs"]
+    assert updated["explanation"]["expected_retry_cost_avoided_rs"] == pytest.approx(
+        updated["scenario_b"]["expected_retry_rs"] - updated["scenario_c"]["expected_retry_rs"])
+    assert updated["explanation"]["additional_operating_cost_rs"] == pytest.approx(
+        updated["scenario_c"]["immediate_cost_rs"] - updated["scenario_a"]["immediate_cost_rs"])
+    assert prop["service_recovery"]["unresolved_future_cost_rs"] == state.settings.retry_cost_rs
+
+
+@pytest.mark.parametrize("cost", [-1, float("nan"), float("inf")])
+def test_recovery_recalculation_rejects_invalid_cost(cost):
+    from raahi.live.replanning import recalculate_proposal_service_recovery
+
+    state, rb, _ = _recovery_fixture()
+    prop = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    with pytest.raises(ValueError, match="cost"):
+        recalculate_proposal_service_recovery(prop, cost)
+
+
+def test_returned_rider_does_not_pay_again_for_return_leg_or_idle_time():
+    state, rb, start = _recovery_fixture()
+    state.sim_time_s = start + 3600
+    settle_and_evaluate_simulation(state)
+    prop = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 2})["proposal"]
+    for key in ("scenario_b", "scenario_c"):
+        assert prop[key]["distance_km"] == prop["scenario_a"]["distance_km"]
+        assert prop[key]["rider_min"] == prop["scenario_a"]["rider_min"]
+        assert prop[key]["total_cost_rs"] == prop["scenario_a"]["total_cost_rs"]
+
+
+def test_recovery_reprice_uses_same_assumption_for_prior_unresolved_parcels():
+    from raahi.live.replanning import recalculate_proposal_service_recovery
+
+    state, rb, _ = _recovery_fixture()
+    first = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    accept_pending_proposal(state, first["proposal_id"])
+    prop = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 1.1})["proposal"]
+    assert prop["scenario_a"]["unassigned_orders"] == 1
+    updated = recalculate_proposal_service_recovery(prop, 200)
+    assert updated["scenario_a"]["unresolved_penalty_rs"] == 200
+    assert updated["scenario_a"]["total_cost_rs"] == pytest.approx(prop["scenario_a"]["total_cost_rs"] + 140)
+    assert updated["cost_analysis"]["disruption_impact_rs"] == pytest.approx(
+        updated["scenario_b"]["total_cost_rs"] - updated["scenario_a"]["total_cost_rs"])
+
+
+def test_repriced_explanation_survives_proposal_decision():
+    from raahi.live.replanning import recalculate_proposal_service_recovery
+
+    state, rb, _ = _recovery_fixture()
+    prop = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    state.pending_proposal = recalculate_proposal_service_recovery(prop, 200)
+    expected = state.pending_proposal["explanation"]
+    view = reject_pending_proposal(state, prop["proposal_id"])["simulation"]
+    assert view["timeline"][0]["details"]["explanation"] == expected
