@@ -17,6 +17,23 @@ from raahi.models import (
 )
 from raahi.storage import _settings_from_dict, _serialize_plan, deserialize_plan, now_ist_iso
 
+class SimulationSnapshotSequencer:
+    """Order HTTP and stream snapshots across resets, independent of simulation time.
+
+    Capture under the service's state lock, before releasing mutable state.
+    Nanosecond revisions are decimal strings to preserve JavaScript precision.
+    """
+
+    def __init__(self) -> None:
+        self._last_revision = 0
+
+    def capture(self, view: dict[str, Any]) -> dict[str, Any]:
+        self._last_revision = max(time.time_ns(), self._last_revision + 1)
+        result = copy.deepcopy(view)
+        result["snapshot_revision"] = str(self._last_revision)
+        return result
+
+
 ALLOWED_SIM_SPEEDS = (1, 2, 5, 10, 60)
 SimStatus = Literal["idle", "running", "paused", "completed"]
 LiveOrderStatus = Literal["pending", "delivered", "failed", "cancelled", "unassigned"]

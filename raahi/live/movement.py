@@ -491,6 +491,8 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
     return {
         "sim_id": state.sim_id,
         "batch_id": state.batch_id,
+        "disruption_count": state.disruption_count,
+        "order_statuses": {oid: ost.status for oid, ost in state.order_states.items()},
         "status": state.status,
         "speed": state.speed,
         "sim_time_s": state.sim_time_s,
