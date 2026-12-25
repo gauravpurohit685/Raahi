@@ -192,9 +192,15 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
                 for oid in st.order_ids:
                     ost = state.order_states.get(oid)
                     if ost and ost.status == "pending":
+                        if ost.retry_not_before_s is not None and (
+                            st.service_start_s < ost.retry_not_before_s
+                            or ost.assigned_rider != route.rider_id
+                            or ost.assigned_visit_id != st.visit_id
+                        ):
+                            continue
                         ost.status = "delivered"
                         ost.completed_at_s = st.service_end_s
-                        ost.attempt_count = max(1, ost.attempt_count)
+                        ost.attempt_count += 1
                         ost.onboard_physical = False
                         if oid not in rs.completed_order_ids:
                             rs.completed_order_ids.append(oid)

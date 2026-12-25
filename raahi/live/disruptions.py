@@ -130,6 +130,9 @@ def _sync_order_states_to_plan(state: SimulationState, plan: PlanResult) -> None
     for r in plan.routes:
         for st in r.stops:
             for oid in st.order_ids:
+                ost = state.order_states.get(oid)
+                if ost and ost.retry_not_before_s is not None and st.service_start_s < ost.retry_not_before_s:
+                    continue
                 pr = plan.parcel_risks.get(oid)
                 p = pr.failure_prob if pr else state.order_states.get(oid, LiveOrderState(oid)).failure_prob
                 eta_map[oid] = (r.rider_id, st.visit_id, st.service_start_s, p)
@@ -155,6 +158,11 @@ def _sync_order_states_to_plan(state: SimulationState, plan: PlanResult) -> None
             ost.assigned_visit_id = None
             ost.eta_s = None
             ost.is_delayed = state.sim_time_s > ost.promised_end_s
+        elif ost.retry_not_before_s is not None:
+            # An omitted retry is not a successful handover. Keep its custody.
+            ost.status = "failed"
+            ost.assigned_visit_id = None
+            ost.eta_s = None
         else:
             ost.status = "unassigned"
             ost.assigned_rider = None
@@ -211,6 +219,7 @@ def _apply_disruption(
     order_map = {o.order_id: o for o in state.orders}
     settings = state.settings
     new_order_obj: Order | None = None
+    retry_order: Order | None = None
     event_extra: dict[str, Any] = {}
 
     if event_type == "customer_unavailable":
@@ -439,7 +448,7 @@ def _apply_disruption(
         if oid not in order_map:
             raise ValueError(f"Order '{oid}' not found.")
         ost = state.order_states[oid]
-        if ost.status not in ("pending", "failed"):
+        if ost.status != "pending":
             raise ValueError(f"Order '{oid}' is already '{ost.status}'.")
         if ost.attempt_count >= 2:
             raise ValueError(f"Order '{oid}' has already exhausted maximum 1 same-day retry.")
@@ -448,6 +457,7 @@ def _apply_disruption(
         ost.attempt_count += 1
         ost.failure_reason = reason
         ost.completed_at_s = state.sim_time_s
+        ost.eta_s = None
         state.incurred_retry_rs += settings.retry_cost_rs
 
         # Evaluate if same-day reattempt is requested
@@ -455,9 +465,13 @@ def _apply_disruption(
         if evaluate_reattempt and ost.attempt_count == 1:
             # Make parcel re-eligible as pending for same-day afternoon/evening retry evaluation
             old_o = order_map[oid]
-            re_s = max(state.sim_time_s + 900, old_o.window_start_s)
-            if re_s + 300 <= min(settings.shift_end_s, old_o.window_end_s):
-                ost.status = "pending"
+            re_s = max(state.sim_time_s + 900, old_o.effective_start_s)
+            svc_s = (settings.entry_service_min + settings.per_parcel_service_min) * 60
+            if (ost.assigned_rider in state.rider_states
+                and state.rider_states[ost.assigned_rider].available
+                and re_s + svc_s <= min(settings.shift_end_s, old_o.effective_end_s)):
+                ost.retry_not_before_s = re_s
+                retry_order = replace(old_o, window_start_s=re_s)
         affected = oid
         event_extra = {"order_id": oid, "failure_reason": reason, "attempt_number": ost.attempt_count}
         title = f"Failed Handover Attempt #{ost.attempt_count}: {oid}"
@@ -481,6 +495,7 @@ def _apply_disruption(
         trigger_event=title,
         affected_target=affected,
         new_order=new_order_obj,
+        retry_order=retry_order,
     )
     state.pending_proposal = proposal
     eval_snap = settle_and_evaluate_simulation(state)
@@ -526,6 +541,19 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
 
     new_plan = deserialize_plan(prop["proposed_plan_serialized"])
     state.active_plan = new_plan
+    # Only an accepted, feasible new visit can reactivate a failed parcel.
+    activated = []
+    for oid in prop.get("retry_order_ids", []):
+        ost = state.order_states.get(oid)
+        if not ost or ost.status != "failed" or ost.retry_not_before_s is None:
+            continue
+        if any(r.rider_id == ost.assigned_rider and state.rider_states[r.rider_id].available
+               and r.is_feasible and oid in st.order_ids and st.service_start_s >= ost.retry_not_before_s
+               for r in new_plan.routes for st in r.stops):
+            ost.status = "pending"
+            ost.completed_at_s = None
+            activated.append(oid)
+    state.history_snapshots[-1]["retry_activated"] = activated
 
     # Update physical transfer charges and pending order ETAs
     for rid, tc in prop.get("rider_transfer_costs", {}).items():

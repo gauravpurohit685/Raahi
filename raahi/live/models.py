@@ -37,6 +37,7 @@ class LiveOrderState:
     failure_prob: float = 0.0
     failure_reason: str = ""
     attempt_count: int = 0
+    retry_not_before_s: int | None = None
     onboard_physical: bool = True
     transferred_from_rider: str | None = None
     landmark_note: str = ""
@@ -107,6 +108,8 @@ def previous_plan_restore_block_reason(state: SimulationState) -> str | None:
     if not state.history_snapshots:
         return None
     snap = state.history_snapshots[-1]
+    if snap.get("retry_activated"):
+        return "Cannot restore the failed delivery's old route after scheduling a retry. Compute a new route proposal."
     previous_costs = snap.get("rider_transfer_costs", {})
     if any(
         abs(rs.transfer_cost_rs - float(previous_costs.get(rid, 0.0))) > 1e-6

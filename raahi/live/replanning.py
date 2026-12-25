@@ -105,14 +105,19 @@ def _split_locked_and_open_stops(
 
     for st in route.stops:
         statuses = [order_states[oid].status for oid in st.order_ids if oid in order_states]
-        has_settled = any(s in ("delivered", "failed") for s in statuses)
+        has_settled = any(s == "delivered" for s in statuses) or any(
+            order_states[oid].status == "failed" and order_states[oid].retry_not_before_s is None
+            for oid in st.order_ids if oid in order_states
+        )
         ongoing = st.arrival_s <= t_now
         if ongoing or has_settled or (statuses and all(s == "cancelled" for s in statuses)):
             locked_stops.append(st)
             # Note: any still-pending sibling at an ongoing/locked stop remains committed there
         else:
             for oid in st.order_ids:
-                if oid in order_states and order_states[oid].status == "pending":
+                if oid in order_states and order_states[oid].status == "pending" and (
+                    order_states[oid].retry_not_before_s is None or st.service_start_s >= order_states[oid].retry_not_before_s
+                ):
                     open_order_ids.append(oid)
 
     return locked_stops, open_order_ids
@@ -408,6 +413,7 @@ def _scenario_cost_summary(
     contact_rs: float,
     transfer_cost_rs: float,
     penalty_unassigned_rs: float = 0.0,
+    retry_order_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Compute exact cost components for Scenario A/B/C without double counting."""
     dist_km = sum(r.total_distance_m for r in plan.routes) / 1000.0
@@ -423,7 +429,9 @@ def _scenario_cost_summary(
                 if oid in cancelled_ids:
                     continue
                 ost = order_states.get(oid)
-                if ost and ost.status in ("delivered", "failed"):
+                if ost and ost.retry_not_before_s is not None and st.service_start_s < ost.retry_not_before_s:
+                    continue
+                if ost and (ost.status == "delivered" or (ost.status == "failed" and oid not in retry_order_ids)):
                     if st.service_end_s > ost.promised_end_s:
                         delayed_count += 1
                     continue
@@ -440,13 +448,14 @@ def _scenario_cost_summary(
     immediate_cost_rs = travel_rs + labour_rs + incurred_retry_rs + contact_rs + transfer_cost_rs
     projected_retry_rs = pending_retry_rs + penalty_unassigned_rs
     total_rs = immediate_cost_rs + projected_retry_rs
-    assigned_active = sum(
-        1
+    assigned_active = len({
+        oid
         for r in plan.routes
         for st in r.stops
         for oid in st.order_ids
-        if oid not in cancelled_ids
-    )
+        if oid not in cancelled_ids and (oid not in order_states or order_states[oid].retry_not_before_s is None
+            or st.service_start_s >= order_states[oid].retry_not_before_s)
+    })
     return {
         "distance_km": round(dist_km, 2),
         "rider_min": round(paid_min, 1),
@@ -555,6 +564,7 @@ def evaluate_disruption_and_propose(
     affected_target: str,
     new_order: Order | None = None,
     urgent_only: bool = False,
+    retry_order: Order | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build Scenario B (unoptimised disruption + fallback) & Scenario C (rolling-horizon optimised plan).
 
@@ -564,6 +574,9 @@ def evaluate_disruption_and_propose(
     t_now = state.sim_time_s
     settings = state.settings
     order_map = {o.order_id: o for o in state.orders}
+    for oid, ost in state.order_states.items():
+        if oid in order_map and ost.retry_not_before_s is not None:
+            order_map[oid] = replace(order_map[oid], window_start_s=max(order_map[oid].window_start_s, ost.retry_not_before_s))
     cancelled_ids = {oid for oid, ost in state.order_states.items() if ost.status == "cancelled"}
     precomputed_risks = rb.precompute_slot_scores(list(order_map.values()))
 
@@ -642,7 +655,9 @@ def evaluate_disruption_and_propose(
 
         # Replay existing remaining stops unchanged against effective_matrix & new customer windows
         open_visits: list[VisitGroup] = []
-        for st in route.stops[len(locked_stops) :]:
+        for st in route.stops:
+            if st in locked_stops:
+                continue
             rem_oids = tuple(oid for oid in st.order_ids if oid in order_map and oid not in cancelled_ids and state.order_states[oid].status == "pending")
             if not rem_oids:
                 continue
@@ -696,6 +711,11 @@ def evaluate_disruption_and_propose(
                 detail="Urgent order cannot be served without dynamic insertion.",
             )
         )
+        b_penalty_retry_rs += settings.retry_cost_rs
+
+    if retry_order is not None:
+        b_unassigned.append(UnassignedRecord(retry_order.order_id, retry_order.entrance_id,
+            "retry_requires_replan", "Failed handover requires a newly scheduled retry visit."))
         b_penalty_retry_rs += settings.retry_cost_rs
 
     plan_b = PlanResult(
@@ -766,6 +786,10 @@ def evaluate_disruption_and_propose(
         pool_orders.append(new_order)
         origin_rider_of[new_order.order_id] = None
 
+    if retry_order is not None:
+        pool_orders.append(retry_order)
+        origin_rider_of[retry_order.order_id] = state.order_states[retry_order.order_id].assigned_rider
+
     # Build consolidated compatible visits over open orders, splitting groups if needed
     pool_map = {o.order_id: o for o in pool_orders}
     consolidated_visits, rejected_merges = build_compatible_visits(pool_orders, settings)
@@ -797,6 +821,9 @@ def evaluate_disruption_and_propose(
         best_choice: tuple[float, str, list[VisitGroup]] | None = None
         cand_rids = sorted(active_rids, key=lambda x: (0 if x == preferred_rid else 1, x))
         for rid in cand_rids:
+            # A failed parcel is still physically carried by its original rider.
+            if retry_order is not None and retry_order.order_id in v.order_ids and rid != origin_rider_of[retry_order.order_id]:
+                continue
             anchor_loc, anchor_t, dep_s, inc_d, inc_w, inc_s, inc_tr = anchor_by_rider[rid]
             cur_list = suffix_by_rider[rid]
             cur_route, cur_tc = _replay_suffix_for_rider(
@@ -971,6 +998,7 @@ def evaluate_disruption_and_propose(
         contact_rs=state.incurred_contact_rs,
         transfer_cost_rs=c_transfer_total,
         penalty_unassigned_rs=c_penalty_retry_rs,
+        retry_order_ids=frozenset([retry_order.order_id]) if retry_order is not None else frozenset(),
     )
 
     # Step 6 Cost Reconciliation Equations
@@ -1088,6 +1116,7 @@ def evaluate_disruption_and_propose(
     proposal = {
         "proposal_id": proposal_id,
         "status": "pending",
+        "retry_order_ids": [retry_order.order_id] if retry_order is not None else [],
         "created_at_ist": seconds_to_ist(t_now),
         "created_at_s": t_now,
         "created_disruption_count": state.disruption_count,
