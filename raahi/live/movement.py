@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from raahi.costs import compute_labour_cost_rs
-from raahi.live.models import SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window, physical_parcel_ids
+from raahi.live.models import SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window, physical_parcel_ids, live_scheduled_stops, unresolved_live_order_ids
 from raahi.models import RiderRoute, RouteStop, seconds_to_ist
 from raahi.travel import classify_routing_mode, haversine_metres
 
@@ -453,13 +453,15 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
     # projected retry each, rather than a normal delivery-risk probability.
     # Do not charge future travel or active-route labour for broken riders.
     stranded_retry_rs = len(stranded_ids) * settings.retry_cost_rs
-    hub_retry_rs = sum(settings.retry_cost_rs for ost in state.order_states.values()
-                       if ost.status == "unassigned" and ost.awaiting_hub_pickup)
-    pending_exp_retry = sum(
-        ost.failure_prob * settings.retry_cost_rs
-        for oid, ost in state.order_states.items()
-        if ost.status == "pending" and oid not in stranded_ids
-    ) + stranded_retry_rs + hub_retry_rs
+    unresolved_ids = unresolved_live_order_ids(state)
+    scheduled = live_scheduled_stops(state)
+    pending_exp_retry = settings.retry_cost_rs * (
+        len(unresolved_ids) + sum(
+            max(state.order_states[oid].failure_prob,
+                0.85 if stop.service_end_s > stop.effective_window_end_s else 0.0)
+            for oid, stop in scheduled.items()
+        )
+    )
     incurred_travel_rs = (total_incurred_dist_m / 1000.0) * settings.travel_rate_per_km
     if settings.payment_model == "fixed_shift":
         incurred_labour_rs = compute_labour_cost_rs(0.0, settings)

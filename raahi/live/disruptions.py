@@ -13,6 +13,7 @@ from raahi.live.movement import settle_and_evaluate_simulation, stranded_order_i
 from raahi.live.replanning import (
     _extend_matrix_with_virtual_nodes,
     evaluate_disruption_and_propose,
+    capture_pre_disruption_cost,
 )
 from raahi.models import (
     Order,
@@ -233,6 +234,7 @@ def _apply_disruption(
 
     # Snapshot pre-disruption active plan so Scenario A = exact state before this disruption
     state.pre_disruption_plan = copy.deepcopy(state.active_plan)
+    pre_disruption_cost = capture_pre_disruption_cost(state)
     order_map = {o.order_id: o for o in state.orders}
     settings = state.settings
     new_order_obj: Order | None = None
@@ -550,6 +552,7 @@ def _apply_disruption(
         affected_target=affected,
         new_order=new_order_obj,
         retry_order=retry_order,
+        pre_disruption_cost=pre_disruption_cost,
     )
     state.pending_proposal = proposal
     eval_snap = settle_and_evaluate_simulation(state)
@@ -667,9 +670,9 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
         title=f"Accepted Proposal ({prop['trigger_event']})",
         summary=(
             f"Dispatcher accepted dynamic reoptimisation {prop['proposal_id']}: "
-            f"estimated loss avoided ₹{prop['cost_analysis']['estimated_loss_avoided_rs']:.2f}."
+            f"estimated fallback minus recovery cost ₹{prop['cost_analysis']['estimated_loss_avoided_rs']:.2f}."
         ),
-        details={"proposal_id": prop["proposal_id"], "cost_analysis": prop["cost_analysis"]},
+        details={"proposal_id": prop["proposal_id"], "cost_analysis": prop["cost_analysis"], "explanation": prop.get("explanation")},
     )
     sim_view = settle_and_evaluate_simulation(state)
     return {"status": "accepted", "proposal_id": prop["proposal_id"], "simulation": sim_view}
@@ -694,7 +697,7 @@ def reject_pending_proposal(state: SimulationState, proposal_id: str | None = No
             f"Dispatcher rejected proposed route update {prop['proposal_id']}; continuing current plan."
             + (f" {len(stranded)} parcel(s) remain stranded and require recovery." if stranded else "")
         ),
-        details={"proposal_id": prop["proposal_id"], "stranded_orders": stranded},
+        details={"proposal_id": prop["proposal_id"], "stranded_orders": stranded, "explanation": prop.get("explanation")},
     )
     sim_view = settle_and_evaluate_simulation(state)
     return {"status": "rejected", "proposal_id": prop["proposal_id"], "simulation": sim_view}

@@ -76,6 +76,25 @@ def respects_rescheduled_window(ost: LiveOrderState | None, stop: Any) -> bool:
     )
 
 
+def live_scheduled_stops(state: SimulationState) -> dict[str, Any]:
+    """Valid pending delivery obligations, excluding invalid history and offline riders."""
+    return {
+        oid: stop for route in state.active_plan.routes
+        if state.rider_states[route.rider_id].available
+        for stop in route.stops for oid in stop.order_ids
+        if (ost := state.order_states.get(oid)) is not None
+        and ost.status == "pending" and ost.assigned_rider == route.rider_id
+        and ost.assigned_visit_id == stop.visit_id and respects_rescheduled_window(ost, stop)
+        and (ost.retry_not_before_s is None or stop.service_start_s >= ost.retry_not_before_s)
+    }
+
+
+def unresolved_live_order_ids(state: SimulationState) -> set[str]:
+    scheduled = live_scheduled_stops(state)
+    return {oid for oid, ost in state.order_states.items()
+            if ost.status == "unassigned" or (ost.status == "pending" and oid not in scheduled)}
+
+
 def physical_parcel_ids(state: SimulationState, rider_id: str) -> set[str]:
     """Live custody, independent of whether a parcel has a planned stop."""
     rs = state.rider_states[rider_id]
