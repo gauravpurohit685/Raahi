@@ -266,6 +266,10 @@ export default function LiveOperationsPage() {
   const pendingOrderOptions = (custTokens?.tokens ?? []).filter((t) => t.status === "pending" ||
     (disruptionType === "order_cancellation" && hubWaitingIds.includes(t.order_id)));
   const prop = sim?.pending_proposal ?? null;
+  const recoveryCost = prop?.service_recovery?.unresolved_future_cost_rs;
+  useEffect(() => {
+    if (recoveryCost !== undefined) setUnresolvedFutureCost(String(recoveryCost));
+  }, [prop?.proposal_id, recoveryCost]);
   const clockHeld = prop !== null;
   const staleProposal = !!prop && (prop.created_at_s !== sim?.sim_time_s || prop.created_disruption_count == null);
   const latestDecision =
@@ -900,8 +904,8 @@ export default function LiveOperationsPage() {
                     <div className="font-semibold text-red-700">{formatInr(prop.cost_analysis.disruption_impact_rs)}</div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-500">Loss Avoided (B − C)</div>
-                    <div className="font-semibold text-teal-700">{formatInr(prop.cost_analysis.estimated_loss_avoided_rs)}</div>
+                    <div className="text-[10px] text-slate-500">{prop.cost_analysis.savings_suppressed ? "Projected Difference (B - C)" : "Estimated Loss Avoided (B - C)"}</div>
+                    <div className={"font-semibold " + (prop.cost_analysis.savings_suppressed ? "text-slate-900" : prop.cost_analysis.estimated_loss_avoided_rs >= 0 ? "text-teal-700" : "text-red-700")}>{formatInr(prop.cost_analysis.estimated_loss_avoided_rs)}</div>
                   </div>
                   <div>
                     <div className="text-[10px] text-slate-500">Residual (C − A)</div>
@@ -969,13 +973,18 @@ export default function LiveOperationsPage() {
                         variant="outline"
                         disabled={busy}
                         onClick={async () => {
+                          const cost = Number(unresolvedFutureCost);
+                          if (!unresolvedFutureCost.trim() || !Number.isFinite(cost) || cost < 0) {
+                            setBanner({ kind: "err", text: "Enter a finite, non-negative unresolved parcel cost." });
+                            return;
+                          }
                           setBusy(true);
+                          setBanner(null);
                           try {
-                            const r = await api.recalculateProposalRecovery(
-                              prop.proposal_id,
-                              Number(unresolvedFutureCost) || 0
-                            );
+                            const r = await api.recalculateProposalRecovery(prop.proposal_id, cost);
                             applySimResponse(r.simulation);
+                          } catch (err) {
+                            setBanner({ kind: "err", text: err instanceof ApiError ? err.message : "Recovery cost update failed." });
                           } finally {
                             setBusy(false);
                           }
