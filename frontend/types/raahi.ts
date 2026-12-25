@@ -592,6 +592,9 @@ export interface SimTimelineEvent {
 }
 
 export interface SimulationStateResponse {
+  snapshot_revision?: string;
+  disruption_count?: number;
+  order_statuses?: Record<string, string>;
   sim_id: string;
   batch_id: string;
   status: "idle" | "running" | "paused" | "completed";
@@ -649,6 +652,7 @@ export interface SimulationStateResponse {
 }
 
 export interface CustomerPortalView {
+  snapshot_revision?: string;
   token: string;
   order_id: string;
   customer_alias: string;
