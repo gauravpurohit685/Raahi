@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from raahi.costs import compute_labour_cost_rs
-from raahi.live.models import SimulationState, append_timeline_event, previous_plan_restore_block_reason
+from raahi.live.models import SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window
 from raahi.models import RiderRoute, RouteStop, seconds_to_ist
 from raahi.travel import classify_routing_mode, haversine_metres
 
@@ -192,6 +192,12 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
                 for oid in st.order_ids:
                     ost = state.order_states.get(oid)
                     if ost and ost.status == "pending":
+                        if ost.rescheduled_start_s is not None and (
+                            not respects_rescheduled_window(ost, st)
+                            or ost.assigned_rider != route.rider_id
+                            or ost.assigned_visit_id != st.visit_id
+                        ):
+                            continue
                         if ost.retry_not_before_s is not None and (
                             st.service_start_s < ost.retry_not_before_s
                             or ost.assigned_rider != route.rider_id
@@ -222,6 +228,9 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
         ost = state.order_states[oid]
         ost.eta_s = None
         ost.is_delayed = t > ost.promised_end_s
+    for ost in state.order_states.values():
+        if ost.status == "pending" and ost.rescheduled_start_s is not None and ost.eta_s is None:
+            ost.is_delayed = t > ost.promised_end_s
 
     # Compute live rider telemetry, positions, completed/remaining polylines, and incurred travel/time
     riders_telemetry: list[dict[str, Any]] = []
@@ -243,6 +252,14 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
         # An accepted recovery plan can omit unrescued stops without moving
         # those parcels. Include live custody in telemetry and physical load.
         assigned_oids = list(dict.fromkeys(oid for st in route.stops for oid in st.order_ids))
+        assigned_oids = [oid for oid in assigned_oids if not (
+            oid in state.order_states and state.order_states[oid].status == "pending"
+            and state.order_states[oid].rescheduled_start_s is not None
+            and state.order_states[oid].assigned_rider != route.rider_id
+        )]
+        assigned_oids.extend(oid for oid, ost in state.order_states.items()
+            if ost.status == "pending" and ost.rescheduled_start_s is not None
+            and ost.assigned_rider == route.rider_id and oid not in assigned_oids)
         assigned_oids.extend(
             oid for oid in sorted(stranded_ids)
             if state.order_states[oid].assigned_rider == route.rider_id
@@ -381,6 +398,8 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
     stop_markers: list[dict[str, Any]] = []
     for route in state.active_plan.routes:
         for st in route.stops:
+            obsolete_window = bool(st.order_ids) and all(oid in state.order_states and state.order_states[oid].status == "pending"
+                and not respects_rescheduled_window(state.order_states[oid], st) for oid in st.order_ids)
             statuses = [state.order_states[oid].status for oid in st.order_ids if oid in state.order_states]
             max_risk = max(
                 (state.order_states[oid].failure_prob for oid in st.order_ids if oid in state.order_states),
@@ -409,8 +428,8 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
                     "lat": st.lat,
                     "lon": st.lon,
                     "order_ids": list(st.order_ids),
-                    "eta_ist": "—" if any(oid in stranded_ids for oid in st.order_ids) else seconds_to_ist(st.service_start_s),
-                    "service_end_ist": "—" if any(oid in stranded_ids for oid in st.order_ids) else seconds_to_ist(st.service_end_s),
+                    "eta_ist": "\u2014" if obsolete_window or any(oid in stranded_ids for oid in st.order_ids) else seconds_to_ist(st.service_start_s),
+                    "service_end_ist": "\u2014" if obsolete_window or any(oid in stranded_ids for oid in st.order_ids) else seconds_to_ist(st.service_end_s),
                     "marker_state": marker_state,
                     "max_risk": round(max_risk, 4),
                     "delayed": delayed,

@@ -38,6 +38,8 @@ class LiveOrderState:
     failure_reason: str = ""
     attempt_count: int = 0
     retry_not_before_s: int | None = None
+    rescheduled_start_s: int | None = None
+    rescheduled_end_s: int | None = None
     onboard_physical: bool = True
     transferred_from_rider: str | None = None
     landmark_note: str = ""
@@ -63,6 +65,14 @@ class LiveRiderState:
     completed_order_ids: list[str] = field(default_factory=list)
     carried_cancelled_order_ids: list[str] = field(default_factory=list)
     remaining_capacity_g: int = 15000
+
+
+def respects_rescheduled_window(ost: LiveOrderState | None, stop: Any) -> bool:
+    """A live slot change is a hard constraint on future handovers, not old route history."""
+    return ost is None or (
+        (ost.rescheduled_start_s is None or stop.service_start_s >= ost.rescheduled_start_s)
+        and (ost.rescheduled_end_s is None or stop.service_end_s <= ost.rescheduled_end_s)
+    )
 
 
 @dataclass
@@ -108,6 +118,8 @@ def previous_plan_restore_block_reason(state: SimulationState) -> str | None:
     if not state.history_snapshots:
         return None
     snap = state.history_snapshots[-1]
+    if snap.get("availability_invalidated"):
+        return "Cannot restore a route that violates the customer's updated availability. Compute a new route proposal."
     if snap.get("retry_activated"):
         return "Cannot restore the failed delivery's old route after scheduling a retry. Compute a new route proposal."
     previous_costs = snap.get("rider_transfer_costs", {})

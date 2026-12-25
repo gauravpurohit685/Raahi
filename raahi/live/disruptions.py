@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event, previous_plan_restore_block_reason
+from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window
 from raahi.live.movement import settle_and_evaluate_simulation, stranded_order_ids
 from raahi.live.replanning import (
     _extend_matrix_with_virtual_nodes,
@@ -131,6 +131,8 @@ def _sync_order_states_to_plan(state: SimulationState, plan: PlanResult) -> None
         for st in r.stops:
             for oid in st.order_ids:
                 ost = state.order_states.get(oid)
+                if not respects_rescheduled_window(ost, st):
+                    continue
                 if ost and ost.retry_not_before_s is not None and st.service_start_s < ost.retry_not_before_s:
                     continue
                 pr = plan.parcel_risks.get(oid)
@@ -155,6 +157,11 @@ def _sync_order_states_to_plan(state: SimulationState, plan: PlanResult) -> None
         ):
             # A parcel omitted by a recovery plan is still physically held by
             # the offline rider. Removing its planned stop is not a handover.
+            ost.assigned_visit_id = None
+            ost.eta_s = None
+            ost.is_delayed = state.sim_time_s > ost.promised_end_s
+        elif ost.rescheduled_start_s is not None and ost.status == "pending":
+            # No feasible visit yet; retain physical custody for a future replan.
             ost.assigned_visit_id = None
             ost.eta_s = None
             ost.is_delayed = state.sim_time_s > ost.promised_end_s
@@ -239,14 +246,25 @@ def _apply_disruption(
 
         old_o = order_map[oid]
         # Allow customer availability rescheduling within shift bounds
-        ns = max(ns, state.sim_time_s)
+        ns = max(ns, state.sim_time_s, settings.shift_start_s)
         if ns + min_svc_s > ne:
             raise ValueError(
                 f"New availability {new_start_ist}–{new_end_ist} already passed relative to current clock {seconds_to_ist(state.sim_time_s)} IST."
             )
-        updated_o = replace(old_o, confirmed_start_s=ns, confirmed_end_s=ne)
+        if ns + min_svc_s > settings.shift_end_s:
+            raise ValueError("New availability does not allow delivery within the rider shift.")
+        # Explicit customer rescheduling replaces the old promised window;
+        # ordinary initial confirmations still intersect the original window.
+        updated_o = replace(old_o, window_start_s=ns, window_end_s=ne, confirmed_start_s=ns, confirmed_end_s=ne)
         state.orders = [updated_o if o.order_id == oid else o for o in state.orders]
         ost.promised_end_s = updated_o.effective_end_s
+        ost.rescheduled_start_s = ns
+        ost.rescheduled_end_s = ne
+        if not any(oid in st.order_ids and respects_rescheduled_window(ost, st)
+                   for r in state.active_plan.routes if r.rider_id == ost.assigned_rider for st in r.stops):
+            ost.eta_s = None
+            ost.assigned_visit_id = None
+            ost.is_delayed = state.sim_time_s > ost.promised_end_s
         ost.confirmed_window_ist = f"{seconds_to_ist(ns)}–{seconds_to_ist(ne)}"
         if not old_o.has_confirmation:
             state.incurred_contact_rs += settings.contact_cost_rs
@@ -536,6 +554,12 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
             "trigger_event": prop["trigger_event"],
             "active_plan": _serialize_plan(state.active_plan),
             "rider_transfer_costs": {rid: rs.transfer_cost_rs for rid, rs in state.rider_states.items()},
+            "availability_invalidated": any(
+                ost.status == "pending" and ost.rescheduled_start_s is not None
+                and not any(oid in st.order_ids and respects_rescheduled_window(ost, st)
+                            for r in state.active_plan.routes if r.rider_id == ost.assigned_rider for st in r.stops)
+                for oid, ost in state.order_states.items()
+            ),
         }
     )
 
@@ -566,6 +590,7 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
         if state.rider_states[route.rider_id].available
         for stop in route.stops
         for oid in stop.order_ids
+        if respects_rescheduled_window(state.order_states.get(oid), stop)
     }
     for oid in prop.get("handover_orders", []):
         ost = state.order_states.get(oid)

@@ -10,7 +10,7 @@ from typing import Any
 
 from raahi.costs import compute_labour_cost_rs
 from raahi.grouping import build_compatible_visits, make_singleton_visits
-from raahi.live.models import SimulationState, append_timeline_event
+from raahi.live.models import SimulationState, append_timeline_event, respects_rescheduled_window
 from raahi.models import (
     Order,
     ParcelRisk,
@@ -102,6 +102,13 @@ def _split_locked_and_open_stops(
     """
     locked_stops: list[RouteStop] = []
     open_order_ids: list[str] = []
+    valid_rescheduled = {
+        oid for st in route.stops for oid in st.order_ids
+        if oid in order_states and order_states[oid].status == "pending"
+        and order_states[oid].assigned_rider == route.rider_id
+        and order_states[oid].rescheduled_start_s is not None
+        and respects_rescheduled_window(order_states[oid], st)
+    }
 
     for st in route.stops:
         statuses = [order_states[oid].status for oid in st.order_ids if oid in order_states]
@@ -118,9 +125,19 @@ def _split_locked_and_open_stops(
                 if oid in order_states and order_states[oid].status == "pending" and (
                     order_states[oid].retry_not_before_s is None or st.service_start_s >= order_states[oid].retry_not_before_s
                 ):
+                    ost = order_states[oid]
+                    if ost.rescheduled_start_s is not None and (
+                        ost.assigned_rider != route.rider_id or (oid in valid_rescheduled and not respects_rescheduled_window(ost, st))
+                    ):
+                        continue
                     open_order_ids.append(oid)
 
-    return locked_stops, open_order_ids
+    # Even a committed/finished old stop cannot freeze a parcel into a window
+    # the customer has changed. Preserve the travelled waypoint, not the obligation.
+    open_order_ids.extend(oid for oid, ost in order_states.items()
+        if ost.status == "pending" and ost.rescheduled_start_s is not None
+        and ost.assigned_rider == route.rider_id and oid not in valid_rescheduled)
+    return locked_stops, list(dict.fromkeys(open_order_ids))
 
 
 def _offline_rider_stops_and_parcels(
@@ -150,6 +167,13 @@ def _offline_rider_stops_and_parcels(
         if ost.status == "pending" and ost.assigned_rider == route.rider_id
     ]
     return locked, pending
+
+
+def _locked_weight_for_replan(locked_stops: list[RouteStop], state: SimulationState, order_map: dict[str, Order]) -> int:
+    """Do not count an obsolete delivery and its new visit as two parcels."""
+    return sum(max(0, st.visit_weight_g - sum(order_map[oid].weight_g for oid in st.order_ids
+        if oid in order_map and oid in state.order_states and state.order_states[oid].status == "pending"
+        and not respects_rescheduled_window(state.order_states[oid], st))) for st in locked_stops)
 
 
 def _replay_suffix_for_rider(
@@ -429,6 +453,8 @@ def _scenario_cost_summary(
                 if oid in cancelled_ids:
                     continue
                 ost = order_states.get(oid)
+                if ost and ost.status == "pending" and not respects_rescheduled_window(ost, st):
+                    continue
                 if ost and ost.retry_not_before_s is not None and st.service_start_s < ost.retry_not_before_s:
                     continue
                 if ost and (ost.status == "delivered" or (ost.status == "failed" and oid not in retry_order_ids)):
@@ -455,6 +481,7 @@ def _scenario_cost_summary(
         for oid in st.order_ids
         if oid not in cancelled_ids and (oid not in order_states or order_states[oid].retry_not_before_s is None
             or st.service_start_s >= order_states[oid].retry_not_before_s)
+        and (oid not in order_states or order_states[oid].status != "pending" or respects_rescheduled_window(order_states[oid], st))
     })
     return {
         "distance_km": round(dist_km, 2),
@@ -658,7 +685,7 @@ def evaluate_disruption_and_propose(
         for st in route.stops:
             if st in locked_stops:
                 continue
-            rem_oids = tuple(oid for oid in st.order_ids if oid in order_map and oid not in cancelled_ids and state.order_states[oid].status == "pending")
+            rem_oids = tuple(oid for oid in st.order_ids if oid in order_map and oid in open_oids and oid not in cancelled_ids and state.order_states[oid].status == "pending")
             if not rem_oids:
                 continue
             rem_orders = [order_map[oid] for oid in rem_oids]
@@ -682,7 +709,7 @@ def evaluate_disruption_and_propose(
         anchor_loc, anchor_t, dep_s, inc_d, inc_w, inc_s, inc_tr = _rider_anchor_for_rolling_horizon(
             route, locked_stops, rs, t_now, settings
         )
-        locked_w = sum(st.visit_weight_g for st in locked_stops)
+        locked_w = _locked_weight_for_replan(locked_stops, state, order_map)
         ballast_w = sum(order_map[oid].weight_g for oid in rs.carried_cancelled_order_ids if oid in order_map)
         rep_r, _ = _replay_suffix_for_rider(
             route.rider_id,
@@ -717,6 +744,15 @@ def evaluate_disruption_and_propose(
         b_unassigned.append(UnassignedRecord(retry_order.order_id, retry_order.entrance_id,
             "retry_requires_replan", "Failed handover requires a newly scheduled retry visit."))
         b_penalty_retry_rs += settings.retry_cost_rs
+
+    for oid, ost in state.order_states.items():
+        if ost.status != "pending" or ost.rescheduled_start_s is None or any(u.order_id == oid for u in b_unassigned):
+            continue
+        if not any(oid in st.order_ids and respects_rescheduled_window(ost, st)
+                   for route in b_routes if state.rider_states[route.rider_id].available for st in route.stops):
+            b_unassigned.append(UnassignedRecord(oid, order_map[oid].entrance_id,
+                "availability_requires_replan", "Updated customer availability requires a feasible new visit."))
+            b_penalty_retry_rs += settings.retry_cost_rs
 
     plan_b = PlanResult(
         plan_name="Scenario B (Unoptimised Disruption)",
@@ -760,7 +796,7 @@ def evaluate_disruption_and_propose(
             if rs.available else _offline_rider_stops_and_parcels(state, route, order_map)
         )
         locked_by_rider[route.rider_id] = locked_stops
-        locked_w_by_rider[route.rider_id] = sum(st.visit_weight_g for st in locked_stops)
+        locked_w_by_rider[route.rider_id] = _locked_weight_for_replan(locked_stops, state, order_map)
         ballast_by_rider[route.rider_id] = sum(
             order_map[oid].weight_g for oid in rs.carried_cancelled_order_ids if oid in order_map
         )
@@ -1040,6 +1076,8 @@ def evaluate_disruption_and_propose(
     for r in plan_b.routes:
         for st in r.stops:
             for oid in st.order_ids:
+                if not respects_rescheduled_window(state.order_states.get(oid), st):
+                    continue
                 pr = plan_b.parcel_risks.get(oid)
                 b_map[oid] = (r.rider_id, seconds_to_ist(st.service_start_s), pr.failure_prob if pr else 0.0)
 
@@ -1047,6 +1085,8 @@ def evaluate_disruption_and_propose(
     for r in plan_c.routes:
         for st in r.stops:
             for oid in st.order_ids:
+                if not respects_rescheduled_window(state.order_states.get(oid), st):
+                    continue
                 pr = plan_c.parcel_risks.get(oid)
                 c_map[oid] = (r.rider_id, seconds_to_ist(st.service_start_s), pr.failure_prob if pr else 0.0)
 
