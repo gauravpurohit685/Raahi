@@ -370,3 +370,77 @@ def test_rescheduled_parcel_does_not_block_sibling_at_shared_stop():
     assert state.order_states["P2"].completed_at_s == group.service_end_s
     assert state.order_states["P1"].onboard_physical
     assert next(r for r in view["riders"] if r["rider_id"] == "R1")["remaining_capacity_g"] == state.settings.rider_capacity_g - 1000
+
+
+def _urgent_params(**overrides):
+    params = {"order_id": "URG_TEST", "entrance_id": "E_URG_TEST", "lat": 12.92, "lon": 77.64,
+              "weight_g": 1000, "window_start_ist": "09:30", "window_end_ist": "10:30"}
+    params.update(overrides)
+    return params
+
+
+@pytest.mark.parametrize("decision", ["reject", "accept_infeasible"])
+def test_urgent_parcel_remains_at_hub_and_is_reconsidered(decision):
+    state, rb, start = _recovery_fixture()
+    state.rider_states["R2"].available = False  # R1 is already out; no available hub rider.
+    proposal = trigger_disruption(state, rb, "urgent_order", _urgent_params())["proposal"]
+    ost = state.order_states["URG_TEST"]
+    assert ost.status == "unassigned" and not ost.onboard_physical
+    assert ost.assigned_rider is None and ost.eta_s is None
+    assert proposal["scenario_b"]["unassigned_orders"] >= 1
+    assert any(u["order_id"] == "URG_TEST" for u in proposal["proposed_plan_serialized"]["unassigned"])
+    if decision == "reject":
+        reject_pending_proposal(state, proposal["proposal_id"])
+    else:
+        accept_pending_proposal(state, proposal["proposal_id"])
+    state = deserialize_sim_state(serialize_sim_state(state))
+    assert state.order_states["URG_TEST"].status == "unassigned"
+    assert not state.order_states["URG_TEST"].onboard_physical
+    # A later disruption finds the waiting parcel when a hub rider becomes available.
+    state.rider_states["R2"].available = True
+    proposal = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 1.1})["proposal"]
+    assert any("URG_TEST" in st["order_ids"] for r in proposal["proposed_plan_serialized"]["routes"]
+               if r["rider_id"] == "R2" for st in r["stops"])
+    accept_pending_proposal(state, proposal["proposal_id"])
+    ost = state.order_states["URG_TEST"]
+    assert ost.status == "pending" and ost.assigned_rider == "R2" and ost.onboard_physical
+    assert sum(o.order_id == "URG_TEST" for o in state.orders) == 1
+    with pytest.raises(ValueError, match="hub"):
+        restore_previous_plan(state)
+
+
+@pytest.mark.parametrize("overrides", [{"lat": 99}, {"lon": float("nan")}, {"entrance_id": "E1", "lat": 13.0}, {"window_start_ist": "18:10", "window_end_ist": "19:00"}])
+def test_invalid_urgent_order_is_rejected_atomically(overrides):
+    state, rb, _ = _recovery_fixture()
+    before = serialize_sim_state(state)
+    with pytest.raises(ValueError):
+        trigger_disruption(state, rb, "urgent_order", _urgent_params(**overrides), idempotency_key="urgent-bad")
+    assert serialize_sim_state(state) == before
+
+
+def test_waiting_urgent_order_can_be_cancelled_without_phantom_load():
+    state, rb, _ = _recovery_fixture()
+    proposal = trigger_disruption(state, rb, "urgent_order", _urgent_params())["proposal"]
+    view = reject_pending_proposal(state, proposal["proposal_id"])["simulation"]
+    assert view["hub_waiting_order_ids"] == ["URG_TEST"]
+    result = trigger_disruption(state, rb, "order_cancellation", {"order_id": "URG_TEST"})
+    assert result["simulation"]["hub_waiting_order_ids"] == []
+    assert state.order_states["URG_TEST"].status == "cancelled"
+    assert not state.order_states["URG_TEST"].onboard_physical
+    assert not any("URG_TEST" in r.carried_cancelled_order_ids for r in state.rider_states.values())
+    assert not any("URG_TEST" in st["order_ids"] for r in result["proposal"]["proposed_plan_serialized"]["routes"] for st in r["stops"])
+
+
+def test_waiting_urgent_order_can_be_loaded_after_rider_returns():
+    state, rb, start = _recovery_fixture()
+    state.rider_states["R2"].available = False
+    proposal = trigger_disruption(state, rb, "urgent_order", _urgent_params())["proposal"]
+    reject_pending_proposal(state, proposal["proposal_id"])
+    state.sim_time_s = start + 1260
+    state.status = "running"
+    view = settle_and_evaluate_simulation(state)
+    assert view["status"] == "running" and view["hub_waiting_order_ids"] == ["URG_TEST"]
+    proposal = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 1.1})["proposal"]
+    accept_pending_proposal(state, proposal["proposal_id"])
+    assert state.order_states["URG_TEST"].assigned_rider == "R1"
+    assert state.order_states["URG_TEST"].status == "pending"
