@@ -241,3 +241,70 @@ def test_duplicate_disruption_returns_complete_current_view_without_reapplying()
     assert duplicate["simulation"]["pending_proposal"] is None
     assert state.disruption_count == 1
     assert len(state.traffic_multipliers) == 1
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_failed_delivery_requires_real_retry_visit(accept):
+    state, rb, start = _recovery_fixture()
+    state.sim_time_s = start + 850  # P2 is being serviced; P1's delivery is finished.
+    settle_and_evaluate_simulation(state)
+    old_end = start + 1080
+    proposal = trigger_disruption(state, rb, "failed_delivery", {"order_id": "P2"})["proposal"]
+    assert state.order_states["P2"].status == "failed"
+    assert state.order_states["P2"].attempt_count == 1
+    assert state.order_states["P2"].eta_s is None
+    if accept:
+        accept_pending_proposal(state, proposal["proposal_id"])
+        retry = state.order_states["P2"]
+        assert retry.status == "pending"
+        assert retry.eta_s >= start + 850 + 900
+        state = deserialize_sim_state(serialize_sim_state(state))
+        state.sim_time_s = old_end
+        settle_and_evaluate_simulation(state)
+        assert state.order_states["P2"].status == "pending"
+        assert state.order_states["P2"].attempt_count == 1
+        retry_stop = next(st for r in state.active_plan.routes for st in r.stops
+                          if "P2" in st.order_ids and st.service_start_s >= start + 1750)
+        state.sim_time_s = retry_stop.service_end_s
+        settle_and_evaluate_simulation(state)
+        assert state.order_states["P2"].status == "delivered"
+        assert state.order_states["P2"].attempt_count == 2
+    else:
+        reject_pending_proposal(state, proposal["proposal_id"])
+        state.sim_time_s = old_end
+        settle_and_evaluate_simulation(state)
+        assert state.order_states["P2"].status == "failed"
+        assert state.order_states["P2"].attempt_count == 1
+        with pytest.raises(ValueError):
+            trigger_disruption(state, rb, "failed_delivery", {"order_id": "P2"})
+    assert state.incurred_retry_rs == state.settings.retry_cost_rs
+
+
+def test_retry_not_offered_when_window_too_short():
+    state, rb, start = _recovery_fixture()
+    proposal = trigger_disruption(state, rb, "failed_delivery", {"order_id": "P1"})["proposal"]
+    assert not proposal["retry_order_ids"]
+    accept_pending_proposal(state, proposal["proposal_id"])
+    state.sim_time_s = start + 780
+    settle_and_evaluate_simulation(state)
+    assert state.order_states["P1"].status == "failed"
+    assert state.order_states["P1"].attempt_count == 1
+
+
+def test_second_failed_attempt_cannot_be_rescheduled_or_delivered():
+    state, rb, start = _recovery_fixture()
+    state.sim_time_s = start + 850
+    proposal = trigger_disruption(state, rb, "failed_delivery", {"order_id": "P2"})["proposal"]
+    accept_pending_proposal(state, proposal["proposal_id"])
+    with pytest.raises(ValueError, match="retry"):
+        restore_previous_plan(state)
+    retry = state.order_states["P2"]
+    state.sim_time_s = retry.eta_s
+    proposal = trigger_disruption(state, rb, "failed_delivery", {"order_id": "P2"})["proposal"]
+    assert not proposal["retry_order_ids"]
+    accept_pending_proposal(state, proposal["proposal_id"])
+    state.sim_time_s = start + 3600
+    settle_and_evaluate_simulation(state)
+    assert state.order_states["P2"].status == "failed"
+    assert state.order_states["P2"].attempt_count == 2
+    assert state.incurred_retry_rs == 2 * state.settings.retry_cost_rs
