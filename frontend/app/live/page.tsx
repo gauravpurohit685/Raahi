@@ -182,6 +182,7 @@ export default function LiveOperationsPage() {
       const res = await api.triggerDisruption({ event_type: disruptionType, params });
       applySimResponse(res.simulation);
       setBanner({ kind: "ok", text: res.message });
+      await invalidate();
     } catch (err) {
       setBanner({
         kind: "err",
@@ -261,7 +262,9 @@ export default function LiveOperationsPage() {
     }
   };
 
-  const pendingOrderOptions = (custTokens?.tokens ?? []).filter((t) => t.status === "pending");
+  const hubWaitingIds = sim?.hub_waiting_order_ids ?? [];
+  const pendingOrderOptions = (custTokens?.tokens ?? []).filter((t) => t.status === "pending" ||
+    (disruptionType === "order_cancellation" && hubWaitingIds.includes(t.order_id)));
   const prop = sim?.pending_proposal ?? null;
   const clockHeld = prop !== null;
   const staleProposal = !!prop && (prop.created_at_s !== sim?.sim_time_s || prop.created_disruption_count == null);
@@ -462,6 +465,16 @@ export default function LiveOperationsPage() {
       )}
 
       {/* Main Workspace: Live Animated Map + Disruption Control Centre */}
+      {hubWaitingIds.length > 0 && (
+        <div role="alert" className="flex gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+          <div>
+            <p className="font-semibold">{hubWaitingIds.length} urgent parcel(s) awaiting hub pickup</p>
+            <p>These orders remain unassigned until a route is approved for a rider who can load them at the hub.</p>
+            <p className="mt-1 text-xs break-words">{hubWaitingIds.join(", ")}</p>
+          </div>
+        </div>
+      )}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         {/* Map + Active Rider Strip */}
         <div className="xl:col-span-7 space-y-3">
@@ -582,7 +595,7 @@ export default function LiveOperationsPage() {
                   disruptionType === "order_cancellation" ||
                   disruptionType === "failed_delivery") && (
                   <div>
-                    <label className="block font-medium text-slate-700 mb-1">Pending Order</label>
+                    <label className="block font-medium text-slate-700 mb-1">{disruptionType === "order_cancellation" ? "Order to cancel" : "Pending Order"}</label>
                     <select
                       aria-label="Target order"
                       value={targetOrderId}
