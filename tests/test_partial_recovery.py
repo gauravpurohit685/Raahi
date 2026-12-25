@@ -308,3 +308,65 @@ def test_second_failed_attempt_cannot_be_rescheduled_or_delivered():
     assert state.order_states["P2"].status == "failed"
     assert state.order_states["P2"].attempt_count == 2
     assert state.incurred_retry_rs == 2 * state.settings.retry_cost_rs
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_customer_reschedule_can_move_outside_original_window(accept):
+    state, rb, start = _recovery_fixture()
+    # P1 is currently being serviced; the requested slot is after the original window.
+    proposal = trigger_disruption(state, rb, "customer_unavailable", {
+        "order_id": "P1", "new_start_ist": "09:30", "new_end_ist": "10:00"
+    })["proposal"]
+    order = next(o for o in state.orders if o.order_id == "P1")
+    assert order.effective_start_s == start + 1800
+    assert order.effective_end_s == start + 3600
+    assert state.order_states["P1"].eta_s is None
+    if accept:
+        accept_pending_proposal(state, proposal["proposal_id"])
+        assert state.order_states["P1"].eta_s >= start + 1800
+        with pytest.raises(ValueError, match="availability"):
+            restore_previous_plan(state)
+    else:
+        reject_pending_proposal(state, proposal["proposal_id"])
+    state = deserialize_sim_state(serialize_sim_state(state))
+    state.sim_time_s = start + 780
+    settle_and_evaluate_simulation(state)
+    assert state.order_states["P1"].status == "pending"
+    assert state.order_states["P1"].attempt_count == 0
+    if not accept:
+        later = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 1.2})["proposal"]
+        accept_pending_proposal(state, later["proposal_id"])
+    assert state.order_states["P1"].eta_s >= start + 1800
+    stop = next(st for r in state.active_plan.routes for st in r.stops if "P1" in st.order_ids and st.service_start_s >= start + 1800)
+    state.sim_time_s = stop.service_end_s
+    settle_and_evaluate_simulation(state)
+    assert state.order_states["P1"].status == "delivered"
+    assert state.order_states["P1"].attempt_count == 1
+
+
+def test_customer_reschedule_rejects_window_outside_shift_atomically():
+    state, rb, _ = _recovery_fixture()
+    before = serialize_sim_state(state)
+    with pytest.raises(ValueError, match="shift"):
+        trigger_disruption(state, rb, "customer_unavailable", {"order_id": "P1", "new_start_ist": "18:30", "new_end_ist": "19:30"})
+    assert serialize_sim_state(state) == before
+
+
+def test_rescheduled_parcel_does_not_block_sibling_at_shared_stop():
+    state, rb, start = _recovery_fixture()
+    route = state.active_plan.routes[0]
+    group = replace(route.stops[1], order_ids=("P1", "P2"), visit_weight_g=2000, load_after_g=0)
+    route.stops = [route.stops[0], group]
+    state.order_states["P2"].assigned_visit_id = group.visit_id
+    state.order_states["P2"].eta_s = group.service_start_s
+    proposal = trigger_disruption(state, rb, "customer_unavailable", {
+        "order_id": "P1", "new_start_ist": "09:30", "new_end_ist": "10:00"
+    })["proposal"]
+    reject_pending_proposal(state, proposal["proposal_id"])
+    state.sim_time_s = group.service_end_s
+    view = settle_and_evaluate_simulation(state)
+    assert state.order_states["P1"].status == "pending"
+    assert state.order_states["P2"].status == "delivered"
+    assert state.order_states["P2"].completed_at_s == group.service_end_s
+    assert state.order_states["P1"].onboard_physical
+    assert next(r for r in view["riders"] if r["rider_id"] == "R1")["remaining_capacity_g"] == state.settings.rider_capacity_g - 1000
