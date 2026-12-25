@@ -35,9 +35,21 @@ def _extend_matrix_with_virtual_nodes(
     base_matrix: TravelMatrix,
     virtual_nodes: list[tuple[str, float, float]],
     settings: ScenarioSettings,
+    *,
+    traffic_multipliers: list[dict[str, Any]] | None = None,
 ) -> TravelMatrix:
-    """Return a TravelMatrix augmented with virtual current-position or new-order nodes."""
-    to_add = [(nid, lat, lon) for nid, lat, lon in virtual_nodes if nid not in base_matrix.coords]
+    """Augment a matrix; when replanning, preserve effective edges at known locations.
+
+    Off-node positions have estimated geometric connections, not road topology.
+    Only these fresh edges need active traffic applied; existing/aliased edges
+    already contain the effective traffic and closure detours.
+    """
+    to_add = []
+    seen = set(base_matrix.coords)
+    for nid, lat, lon in virtual_nodes:
+        if nid not in seen:
+            seen.add(nid)
+            to_add.append((nid, lat, lon))
     if not to_add:
         return base_matrix
 
@@ -57,6 +69,29 @@ def _extend_matrix_with_virtual_nodes(
             dist_m[i][j] = base_matrix.distance_m[i][j]
             dur_s[i][j] = base_matrix.duration_s[i][j]
 
+    aliases = {i: i for i in range(old_n)}
+    traffic_zones = []
+    if traffic_multipliers is not None:
+        # Local import avoids the disruption/replanning module dependency cycle.
+        from raahi.live.disruptions import _location_matches_area
+
+        for i in range(old_n, total_n):
+            lat, lon = new_coords[new_ids[i]]
+            for j in range(old_n):
+                known_lat, known_lon = new_coords[new_ids[j]]
+                if haversine_metres(lat, lon, known_lat, known_lon) <= 1.0:
+                    aliases[i] = j
+                    break
+        for zone in traffic_multipliers:
+            area = str(zone.get("area", "all"))
+            affected = {
+                i for i in range(total_n)
+                if _location_matches_area(
+                    new_ids[aliases.get(i, i)], *new_coords[new_ids[i]], area
+                )
+            }
+            traffic_zones.append((affected, max(1.0, float(zone.get("multiplier", 1.5)))))
+
     for i in range(total_n):
         lat1, lon1 = new_coords[new_ids[i]]
         for j in range(total_n):
@@ -64,10 +99,18 @@ def _extend_matrix_with_virtual_nodes(
                 continue
             if i < old_n and j < old_n:
                 continue
+            if i in aliases and j in aliases:
+                # Inherit asymmetric routes and unreachable sentinels exactly.
+                dist_m[i][j] = base_matrix.distance_m[aliases[i]][aliases[j]]
+                dur_s[i][j] = base_matrix.duration_s[aliases[i]][aliases[j]]
+                continue
             lat2, lon2 = new_coords[new_ids[j]]
             straight = haversine_metres(lat1, lon1, lat2, lon2)
             d_val = max(1, int(round(straight * settings.detour_factor))) if straight > 1.0 else 0
             t_val = max(1, int(round(d_val / speed_mps))) if d_val > 0 else 0
+            for affected, multiplier in traffic_zones:
+                if i in affected or j in affected:
+                    t_val = int(round(t_val * multiplier))
             dist_m[i][j] = d_val
             dur_s[i][j] = t_val
 
@@ -635,7 +678,10 @@ def evaluate_disruption_and_propose(
     for order in hub_orders.values():
         virtual_nodes.append((order.entrance_id, order.lat, order.lon))
 
-    aug_matrix = _extend_matrix_with_virtual_nodes(state.effective_matrix, virtual_nodes, settings)
+    aug_matrix = _extend_matrix_with_virtual_nodes(
+        state.effective_matrix, virtual_nodes, settings,
+        traffic_multipliers=state.traffic_multipliers,
+    )
 
     # ------------------------------------------------------------------
     # SCENARIO B: Disrupted plan WITHOUT corrective optimisation + fallback policy

@@ -293,7 +293,7 @@ def _apply_disruption(
         area = str(params.get("area", "HSR"))
         multiplier = float(params.get("multiplier", 1.6))
         duration_min = int(params.get("duration_min", 60))
-        if multiplier < 1.05 or multiplier > 4.0:
+        if not math.isfinite(multiplier) or not 1.05 <= multiplier <= 4.0:
             raise ValueError("Traffic multiplier must be between 1.05 and 4.0.")
         if duration_min < 5 or duration_min > 480:
             raise ValueError("Duration must be between 5 and 480 minutes.")
@@ -347,24 +347,36 @@ def _apply_disruption(
     elif event_type == "road_closure":
         from_loc = str(params.get("from_loc", settings.depot_id)).strip()
         to_loc = str(params.get("to_loc", "")).strip()
-        if not to_loc or to_loc not in state.base_matrix.coords or from_loc not in state.base_matrix.coords:
-            # Default cleanly to first upcoming pending leg in active plan
+        coords = state.base_matrix.coords
+        if from_loc not in coords or (to_loc and to_loc not in coords):
+            raise ValueError("Provide distinct valid location IDs for road closure.")
+        if not to_loc:
+            # Only infer a corridor when no destination is supplied.
+            # Skip same-location stops, completed deliveries, and invalid nodes.
             for r in state.active_plan.routes:
                 for idx, st in enumerate(r.stops):
-                    if state.order_states.get(st.order_ids[0], LiveOrderState("")).status == "pending":
-                        from_loc = settings.depot_id if idx == 0 else r.stops[idx - 1].entrance_id
-                        to_loc = st.entrance_id
+                    previous = settings.depot_id if idx == 0 else r.stops[idx - 1].entrance_id
+                    if previous not in coords or st.entrance_id not in coords or previous == st.entrance_id:
+                        continue
+                    if any(oid in state.order_states and state.order_states[oid].status == "pending"
+                           for oid in st.order_ids):
+                        if "from_loc" in params and previous != from_loc:
+                            continue
+                        from_loc, to_loc = previous, st.entrance_id
                         break
                 if to_loc:
                     break
-        if not from_loc or not to_loc or from_loc == to_loc:
+        if from_loc not in coords or to_loc not in coords or from_loc == to_loc:
             raise ValueError("Provide distinct valid location IDs for road closure.")
+        bidirectional = params.get("bidirectional", True)
+        if not isinstance(bidirectional, bool):
+            raise ValueError("Road closure bidirectional must be a boolean.")
 
         state.road_closures.append(
             {
                 "from_loc": from_loc,
                 "to_loc": to_loc,
-                "bidirectional": bool(params.get("bidirectional", True)),
+                "bidirectional": bidirectional,
                 "mode_note": "Simulated local road-graph exclusion (OSRM turn-exclusion unsupported offline)",
                 "closed_at_ist": seconds_to_ist(state.sim_time_s),
             }
