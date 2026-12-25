@@ -444,3 +444,89 @@ def test_waiting_urgent_order_can_be_loaded_after_rider_returns():
     accept_pending_proposal(state, proposal["proposal_id"])
     assert state.order_states["URG_TEST"].assigned_rider == "R1"
     assert state.order_states["URG_TEST"].status == "pending"
+ 
+
+def _capture_replanning_matrix(monkeypatch):
+    import raahi.live.replanning as replanning
+
+    matrices = []
+    original = replanning._extend_matrix_with_virtual_nodes
+
+    def capture(*args, **kwargs):
+        matrix = original(*args, **kwargs)
+        matrices.append(matrix)
+        return matrix
+
+    monkeypatch.setattr(replanning, "_extend_matrix_with_virtual_nodes", capture)
+    return matrices
+
+
+def test_virtual_rider_inherits_directional_road_closure(monkeypatch):
+    from raahi.travel import UNREACHABLE_SENTINEL
+
+    state, rb, _ = _recovery_fixture()
+    matrices = _capture_replanning_matrix(monkeypatch)
+    hub = state.settings.depot_id
+    trigger_disruption(state, rb, "road_closure",
+                       {"from_loc": "E1", "to_loc": hub, "bidirectional": False})
+    matrix = matrices[-1]
+    assert matrix.dur("CUR_R1", hub) == UNREACHABLE_SENTINEL
+    assert matrix.dist("CUR_R1", hub) == UNREACHABLE_SENTINEL
+    assert matrix.dur(hub, "CUR_R1") == state.effective_matrix.dur(hub, "E1")
+    assert matrix.dur("CUR_R1", "CUR_R2") == UNREACHABLE_SENTINEL
+    assert matrix.dur("CUR_R2", "CUR_R1") == state.effective_matrix.dur(hub, "E1")
+
+
+def test_traffic_applies_to_midroute_virtual_edges(monkeypatch):
+    state, rb, start = _recovery_fixture()
+    state.sim_time_s = start + 90
+    settle_and_evaluate_simulation(state)
+    matrices = _capture_replanning_matrix(monkeypatch)
+    hub = state.settings.depot_id
+    baseline = trigger_disruption(state, rb, "traffic_congestion",
+                                  {"area": "no-matching-area", "multiplier": 2})["proposal"]
+    normal = matrices[-1].dur("CUR_R1", hub)
+    assert normal > 0
+    reject_pending_proposal(state, baseline["proposal_id"])
+    trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 2})
+    matrix = matrices[-1]
+    assert matrix.dur("CUR_R1", hub) == 2 * normal
+    assert matrix.dur(hub, "CUR_R1") == 2 * normal
+    assert matrix.dur(hub, "CUR_R2") == 0
+    assert matrix.dur(hub, "E1") == state.effective_matrix.dur(hub, "E1")
+
+
+@pytest.mark.parametrize("params", [
+    {"from_loc": "missing", "to_loc": "E1"},
+    {"from_loc": "E1", "to_loc": "missing"},
+    {"from_loc": "E1", "to_loc": "E1"},
+    {"from_loc": "E1", "to_loc": "HUB_HSR", "bidirectional": "false"},
+])
+def test_invalid_explicit_closure_rejected_atomically(params):
+    state, rb, start = _recovery_fixture()
+    state.sim_time_s = start + 90
+    settle_and_evaluate_simulation(state)
+    before = serialize_sim_state(state)
+    with pytest.raises(ValueError):
+        trigger_disruption(state, rb, "road_closure", params)
+    assert serialize_sim_state(state) == before
+
+
+def test_nonfinite_traffic_multiplier_rejected_atomically():
+    state, rb, _ = _recovery_fixture()
+    before = serialize_sim_state(state)
+    with pytest.raises(ValueError, match="Traffic multiplier"):
+        trigger_disruption(state, rb, "traffic_congestion",
+                           {"area": "no-matching-area", "multiplier": float("nan")})
+    assert serialize_sim_state(state) == before
+
+
+def test_colocated_virtual_node_does_not_double_apply_traffic(monkeypatch):
+    state, rb, _ = _recovery_fixture()
+    matrices = _capture_replanning_matrix(monkeypatch)
+    hub = state.settings.depot_id
+    trigger_disruption(state, rb, "traffic_congestion", {"area": "HSR", "multiplier": 2})
+    matrix = matrices[-1]
+    assert matrix.dur("CUR_R1", hub) == state.effective_matrix.dur("E1", hub) == 360
+    assert matrix.dur("CUR_R1", "CUR_R2") == 360
+    assert matrix.dist("CUR_R1", hub) == state.base_matrix.dist("E1", hub)
