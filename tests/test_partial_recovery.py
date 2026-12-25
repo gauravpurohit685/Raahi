@@ -530,3 +530,105 @@ def test_colocated_virtual_node_does_not_double_apply_traffic(monkeypatch):
     assert matrix.dur("CUR_R1", hub) == state.effective_matrix.dur("E1", hub) == 360
     assert matrix.dur("CUR_R1", "CUR_R2") == 360
     assert matrix.dist("CUR_R1", hub) == state.base_matrix.dist("E1", hub)
+
+
+def test_returned_rider_can_use_full_capacity_for_new_order():
+    state, rb, start = _recovery_fixture()
+    state.settings = replace(state.settings, rider_capacity_g=3000)
+    state.rider_states["R2"].available = False
+    state.sim_time_s = start + 1260
+    settle_and_evaluate_simulation(state)
+    proposal = trigger_disruption(state, rb, "urgent_order", _urgent_params(weight_g=3000))["proposal"]
+    assert not any(u["order_id"] == "URG_TEST" for u in proposal["proposed_plan_serialized"]["unassigned"])
+    view = accept_pending_proposal(state, proposal["proposal_id"])["simulation"]
+    assert state.order_states["URG_TEST"].assigned_rider == "R1"
+    assert next(r for r in view["riders"] if r["rider_id"] == "R1")["remaining_capacity_g"] == 0
+
+
+def test_retry_does_not_count_failed_parcel_or_history_twice():
+    state, rb, start = _recovery_fixture()
+    state.settings = replace(state.settings, rider_capacity_g=3000)
+    state.sim_time_s = start + 850
+    settle_and_evaluate_simulation(state)
+    proposal = trigger_disruption(state, rb, "failed_delivery", {"order_id": "P2"})["proposal"]
+    assert proposal["retry_order_ids"] == ["P2"]
+    route = next(r for r in proposal["proposed_plan_serialized"]["routes"] if r["rider_id"] == "R1")
+    assert route["peak_load_g"] == 1000
+    accept_pending_proposal(state, proposal["proposal_id"])
+    assert state.order_states["P2"].status == "pending"
+
+
+def test_omitted_pending_parcel_keeps_physical_custody_and_can_replan():
+    state, rb, start = _recovery_fixture()
+    state.rider_states["R2"].available = False
+    state.orders = [replace(o, window_end_s=start + 800) if o.order_id == "P2" else o for o in state.orders]
+    proposal = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 2})["proposal"]
+    assert any(u["order_id"] == "P2" for u in proposal["proposed_plan_serialized"]["unassigned"])
+    view = accept_pending_proposal(state, proposal["proposal_id"])["simulation"]
+    ost = state.order_states["P2"]
+    assert ost.status == "pending" and ost.assigned_rider == "R1" and ost.onboard_physical
+    assert ost.assigned_visit_id is None and ost.eta_s is None
+    r1 = next(r for r in view["riders"] if r["rider_id"] == "R1")
+    assert r1["remaining_capacity_g"] == state.settings.rider_capacity_g - 2000
+    state = deserialize_sim_state(serialize_sim_state(state))
+    state.orders = [replace(o, window_end_s=start + 3600) if o.order_id == "P2" else o for o in state.orders]
+    next_proposal = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 1.1})["proposal"]
+    assert any("P2" in st["order_ids"] for r in next_proposal["proposed_plan_serialized"]["routes"] for st in r["stops"])
+
+
+def test_failed_parcel_without_visit_still_reserves_capacity():
+    state, rb, start = _recovery_fixture()
+    state.settings = replace(state.settings, rider_capacity_g=3000)
+    route = state.active_plan.routes[0]
+    route.stops = route.stops[:2]
+    ost = state.order_states["P2"]
+    ost.status = "failed"
+    ost.assigned_visit_id = None
+    ost.eta_s = None
+    view = settle_and_evaluate_simulation(state)
+    r1 = next(r for r in view["riders"] if r["rider_id"] == "R1")
+    assert r1["remaining_capacity_g"] == 1000
+
+
+def test_cancelled_parcel_counts_once_until_depot_return():
+    state, rb, start = _recovery_fixture()
+    state.settings = replace(state.settings, rider_capacity_g=3000)
+    state.rider_states["R2"].available = False
+    proposal = trigger_disruption(state, rb, "order_cancellation", {"order_id": "P1"})["proposal"]
+    route = next(r for r in proposal["proposed_plan_serialized"]["routes"] if r["rider_id"] == "R1")
+    assert route["peak_load_g"] == 2000
+    assert route["is_feasible"]
+    view = accept_pending_proposal(state, proposal["proposal_id"])["simulation"]
+    assert state.order_states["P1"].onboard_physical
+    assert next(r for r in view["riders"] if r["rider_id"] == "R1")["remaining_capacity_g"] == 1000
+    state.sim_time_s = state.active_plan.routes[0].return_arrival_s
+    view = settle_and_evaluate_simulation(state)
+    assert not state.order_states["P1"].onboard_physical
+    assert next(r for r in view["riders"] if r["rider_id"] == "R1")["remaining_capacity_g"] == 3000
+
+
+def test_failed_ballast_prevents_overloading_recovery_rider():
+    from raahi.live.models import LiveOrderState
+
+    state, rb, _ = _recovery_fixture()
+    state.settings = replace(state.settings, rider_capacity_g=3000)
+    # R2 has a failed parcel with no route visit, physically still in the bag.
+    extra = replace(state.orders[0], order_id="FAILED_BALLAST", weight_g=2500)
+    state.orders.append(extra)
+    state.order_states[extra.order_id] = LiveOrderState(extra.order_id, status="failed", assigned_rider="R2")
+    proposal = trigger_disruption(state, rb, "rider_breakdown", {"rider_id": "R1"})["proposal"]
+    assert not proposal["handover_orders"]
+    accept_pending_proposal(state, proposal["proposal_id"])
+    assert state.rider_states["R2"].remaining_capacity_g == 500
+    assert state.order_states["P2"].assigned_rider == "R1"
+
+
+def test_accept_rejects_overcapacity_even_if_serialized_peak_is_false():
+    state, rb, _ = _recovery_fixture()
+    proposal = trigger_disruption(state, rb, "urgent_order", _urgent_params())["proposal"]
+    # Simulate an outdated proposal calculated under a higher capacity.
+    state.settings = replace(state.settings, rider_capacity_g=500)
+    before = serialize_sim_state(state)
+    with pytest.raises(ValueError, match="capacity"):
+        accept_pending_proposal(state, proposal["proposal_id"])
+    assert serialize_sim_state(state) == before
