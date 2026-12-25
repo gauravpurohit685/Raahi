@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Play,
@@ -25,6 +25,7 @@ import {
   useSimState,
 } from "@/hooks/useRaahi";
 import { api, ApiError } from "@/lib/api";
+import { isSimulationSnapshot, newestSimulationSnapshot } from "@/lib/simSnapshot";
 import { formatInr, getRiderColor } from "@/lib/utils";
 import type { SimulationStateResponse } from "@/types/raahi";
 import { RouteMap } from "@/components/RouteMap";
@@ -53,11 +54,23 @@ export default function LiveOperationsPage() {
   const qc = useQueryClient();
   const invalidate = useInvalidateAllRaahi();
   const [sseConnected, setSseConnected] = useState(false);
-  const { data: sim, isLoading } = useSimState(!sseConnected);
-  const { data: demoMode } = useDemoMode();
-  const { data: custTokens } = useCustomerTokens();
+  const { data: sim, isLoading, isError: simError, refetch: refetchSim } = useSimState(!sseConnected);
+  const { data: demoMode } = useDemoMode(true);
+  const { data: custTokens } = useCustomerTokens(true);
 
   const [busy, setBusy] = useState(false);
+  const actionInFlight = useRef(false);
+  const disruptionAttempt = useRef<{ signature: string; key: string } | null>(null);
+  const beginAction = () => {
+    if (actionInFlight.current) return false;
+    actionInFlight.current = true;
+    setBusy(true);
+    return true;
+  };
+  const endAction = () => {
+    actionInFlight.current = false;
+    setBusy(false);
+  };
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [selectedRider, setSelectedRider] = useState<string>("all");
   const [showDemoPanel, setShowDemoPanel] = useState<boolean>(false);
@@ -84,47 +97,76 @@ export default function LiveOperationsPage() {
   const [failReason, setFailReason] = useState<string>("Customer not available");
   const [unresolvedFutureCost, setUnresolvedFutureCost] = useState<string>("60");
 
-  // Authoritative SSE stream when simulation is running (auto-fallback to controlled TanStack polling cleanly)
+  // Treat the stream as connected only after a valid snapshot. Polling stays
+  // active during startup, disconnects, pauses and retries.
   useEffect(() => {
     if (sim?.status !== "running" || typeof EventSource === "undefined") return;
-    const es = new EventSource(api.simStreamUrl(700));
+    let stopped = false;
+    let activeSource: EventSource | undefined;
     let stallTimer: ReturnType<typeof setTimeout> | undefined;
-    const usePolling = () => {
-      if (stallTimer) clearTimeout(stallTimer);
-      setSseConnected(false);
-      es.close();
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const connect = () => {
+      if (stopped) return;
+      const source = new EventSource(api.simStreamUrl(700));
+      activeSource = source;
+      const fallback = () => {
+        if (stopped || activeSource !== source) return;
+        activeSource = undefined;
+        if (stallTimer) clearTimeout(stallTimer);
+        source.close();
+        setSseConnected(false);
+        retryTimer = setTimeout(connect, 5_000);
+      };
+      const watchdog = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(fallback, 10_000);
+      };
+      watchdog();
+      source.onerror = fallback;
+      source.onmessage = (ev) => {
+        if (stopped || activeSource !== source) return;
+        try {
+          const parsed: unknown = JSON.parse(ev.data);
+          if (!isSimulationSnapshot(parsed)) return;
+          watchdog();
+          qc.setQueryData<SimulationStateResponse>(["simState"],
+            (previous) => newestSimulationSnapshot(previous, parsed));
+          setSseConnected(true);
+        } catch {
+          // A malformed chunk cannot replace the last known state or keep the
+          // watchdog alive indefinitely.
+        }
+      };
     };
-    const watchStream = () => {
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(usePolling, 10_000);
-    };
-    es.onopen = () => { setSseConnected(true); watchStream(); };
-    es.onerror = usePolling;
-    es.onmessage = (ev) => {
-      watchStream();
-      try {
-        const parsed = JSON.parse(ev.data) as SimulationStateResponse;
-        qc.setQueryData(["simState"], parsed);
-      } catch {
-        // Ignore malformed SSE chunk
-      }
-    };
+    connect();
     return () => {
+      stopped = true;
       if (stallTimer) clearTimeout(stallTimer);
-      es.close();
+      if (retryTimer) clearTimeout(retryTimer);
+      activeSource?.close();
       setSseConnected(false);
     };
   }, [sim?.status, qc]);
 
   const applySimResponse = (nextSim: SimulationStateResponse) => {
-    qc.setQueryData(["simState"], nextSim);
+    qc.setQueryData<SimulationStateResponse>(["simState"],
+      (previous) => newestSimulationSnapshot(previous, nextSim));
   };
+
+  const hubWaitingIds = sim?.hub_waiting_order_ids ?? [];
+  const pendingOrderOptions = (custTokens?.tokens ?? []).filter((t) => {
+    const status = sim?.order_statuses?.[t.order_id] ?? t.status;
+    return status === "pending" || (disruptionType === "order_cancellation"
+      && status === "unassigned" && hubWaitingIds.includes(t.order_id));
+  });
+  const targetRequired = ["customer_unavailable", "order_cancellation", "failed_delivery"].includes(disruptionType);
+  const validTargetOrderId = pendingOrderOptions.some((o) => o.order_id === targetOrderId) ? targetOrderId : "";
 
   const runControl = async (
     action: "start" | "pause" | "resume" | "reset" | "next_event" | "set_speed",
     speed?: 1 | 2 | 5 | 10 | 60
   ) => {
-    setBusy(true);
+    if (!beginAction()) return;
     setBanner(null);
     try {
       const res = await api.simControl({ action, speed });
@@ -135,19 +177,24 @@ export default function LiveOperationsPage() {
         kind: "err",
         text: err instanceof ApiError ? err.message : "Simulation control failed.",
       });
+      void refetchSim();
     } finally {
-      setBusy(false);
+      endAction();
     }
   };
 
   const handleTriggerDisruption = async (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
+    if (targetRequired && !validTargetOrderId) {
+      setBanner({ kind: "err", text: "Select a currently eligible order." });
+      return;
+    }
+    if (!beginAction()) return;
     setBanner(null);
     try {
       let params: Record<string, unknown> = {};
       if (disruptionType === "customer_unavailable") {
-        params = { order_id: targetOrderId, new_start_ist: newStartIst, new_end_ist: newEndIst };
+        params = { order_id: validTargetOrderId, new_start_ist: newStartIst, new_end_ist: newEndIst };
       } else if (disruptionType === "traffic_congestion") {
         params = {
           area: trafficArea,
@@ -170,16 +217,23 @@ export default function LiveOperationsPage() {
           payment: urgPayment,
         };
       } else if (disruptionType === "order_cancellation") {
-        params = { order_id: targetOrderId };
+        params = { order_id: validTargetOrderId };
       } else if (disruptionType === "failed_delivery") {
         params = {
-          order_id: targetOrderId,
+          order_id: validTargetOrderId,
           failure_reason: failReason,
           evaluate_same_day_reattempt: true,
         };
       }
 
-      const res = await api.triggerDisruption({ event_type: disruptionType, params });
+      const signature = JSON.stringify([sim?.sim_id, disruptionType, params]);
+      if (disruptionAttempt.current?.signature !== signature) {
+        disruptionAttempt.current = { signature, key: crypto.randomUUID() };
+      }
+      const res = await api.triggerDisruption({
+        event_type: disruptionType, params, idempotency_key: disruptionAttempt.current.key,
+      });
+      disruptionAttempt.current = null;
       applySimResponse(res.simulation);
       setBanner({ kind: "ok", text: res.message });
       await invalidate();
@@ -188,13 +242,16 @@ export default function LiveOperationsPage() {
         kind: "err",
         text: err instanceof ApiError ? err.message : "Failed to apply disruption.",
       });
+      // Keep the same key only if the server outcome was uncertain.
+      if (!(err instanceof ApiError) || err.status !== 0) disruptionAttempt.current = null;
+      void refetchSim();
     } finally {
-      setBusy(false);
+      endAction();
     }
   };
 
   const handleProposalAction = async (mode: "accept" | "reject" | "restore") => {
-    setBusy(true);
+    if (!beginAction()) return;
     setBanner(null);
     try {
       if (mode === "accept" && sim?.pending_proposal) {
@@ -219,13 +276,14 @@ export default function LiveOperationsPage() {
         kind: "err",
         text: err instanceof ApiError ? err.message : "Action failed.",
       });
+      void refetchSim();
     } finally {
-      setBusy(false);
+      endAction();
     }
   };
 
   const handleDemoStep = async (stepNum: number) => {
-    setBusy(true);
+    if (!beginAction()) return;
     setBanner(null);
     try {
       const res = await api.demoModeStep(stepNum);
@@ -238,13 +296,14 @@ export default function LiveOperationsPage() {
         kind: "err",
         text: err instanceof ApiError ? err.message : "Demo step failed.",
       });
+      void refetchSim();
     } finally {
-      setBusy(false);
+      endAction();
     }
   };
 
   const handleDemoReset = async () => {
-    setBusy(true);
+    if (!beginAction()) return;
     setBanner(null);
     try {
       const res = await api.demoModeReset();
@@ -257,21 +316,20 @@ export default function LiveOperationsPage() {
         kind: "err",
         text: err instanceof ApiError ? err.message : "Demo reset failed.",
       });
+      void refetchSim();
     } finally {
-      setBusy(false);
+      endAction();
     }
   };
 
-  const hubWaitingIds = sim?.hub_waiting_order_ids ?? [];
-  const pendingOrderOptions = (custTokens?.tokens ?? []).filter((t) => t.status === "pending" ||
-    (disruptionType === "order_cancellation" && hubWaitingIds.includes(t.order_id)));
   const prop = sim?.pending_proposal ?? null;
   const recoveryCost = prop?.service_recovery?.unresolved_future_cost_rs;
   useEffect(() => {
     if (recoveryCost !== undefined) setUnresolvedFutureCost(String(recoveryCost));
   }, [prop?.proposal_id, recoveryCost]);
   const clockHeld = prop !== null;
-  const staleProposal = !!prop && (prop.created_at_s !== sim?.sim_time_s || prop.created_disruption_count == null);
+  const staleProposal = !!prop && (prop.created_at_s !== sim?.sim_time_s || prop.created_disruption_count == null
+    || (sim?.disruption_count != null && prop.created_disruption_count !== sim.disruption_count));
   const latestDecision =
     prop?.explanation ??
     (sim?.timeline.find((ev) => ev.details && "explanation" in ev.details)?.details
@@ -286,8 +344,18 @@ export default function LiveOperationsPage() {
     return <div className="text-sm text-slate-600 p-6">Loading authoritative simulation state...</div>;
   }
 
+  if (!sim) {
+    return <div className="p-6 text-sm text-slate-600" role="status">
+      {simError ? "Simulation state unavailable." : "Waiting for simulation state."}{" "}
+      <Button size="sm" onClick={() => void refetchSim()}>Retry</Button>
+    </div>;
+  }
+
   return (
     <div className="space-y-4">
+      {simError && !sseConnected && <div role="alert" className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">
+        Live updates interrupted. Showing the last confirmed state; trying to reconnect.
+      </div>}
       {/* Header & Clock Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -602,10 +670,11 @@ export default function LiveOperationsPage() {
                     <label className="block font-medium text-slate-700 mb-1">{disruptionType === "order_cancellation" ? "Order to cancel" : "Pending Order"}</label>
                     <select
                       aria-label="Target order"
-                      value={targetOrderId}
+                      value={validTargetOrderId}
                       onChange={(e) => setTargetOrderId(e.target.value)}
                       className="w-full h-9 rounded-md border border-slate-300 bg-white px-2 text-xs"
                     >
+                      <option value="" disabled>{pendingOrderOptions.length ? "Select an eligible order" : "No eligible orders"}</option>
                       {pendingOrderOptions.map((o) => (
                         <option key={o.order_id} value={o.order_id}>
                           {o.order_id} ({o.entrance_id})
@@ -797,7 +866,7 @@ export default function LiveOperationsPage() {
                 )}
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <Button type="submit" size="sm" variant="primary" disabled={busy}>
+                  <Button type="submit" size="sm" variant="primary" disabled={busy || !sim || (targetRequired && !validTargetOrderId)}>
                     Trigger Disruption &amp; Compute Proposal
                   </Button>
                   {(sim?.can_restore_previous || sim?.restore_block_reason) && (
@@ -978,15 +1047,16 @@ export default function LiveOperationsPage() {
                             setBanner({ kind: "err", text: "Enter a finite, non-negative unresolved parcel cost." });
                             return;
                           }
-                          setBusy(true);
+                          if (!beginAction()) return;
                           setBanner(null);
                           try {
                             const r = await api.recalculateProposalRecovery(prop.proposal_id, cost);
                             applySimResponse(r.simulation);
                           } catch (err) {
                             setBanner({ kind: "err", text: err instanceof ApiError ? err.message : "Recovery cost update failed." });
+                            void refetchSim();
                           } finally {
-                            setBusy(false);
+                            endAction();
                           }
                         }}
                       >
