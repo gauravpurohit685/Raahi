@@ -623,6 +623,7 @@ export interface SimulationStateResponse {
     contact_cost_rs: number;
   };
   stranded_order_ids: string[];
+  hub_waiting_order_ids?: string[];
   riders: LiveRiderTelemetry[];
   stop_markers: LiveStopMarker[];
   active_disruptions: {
