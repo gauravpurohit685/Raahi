@@ -8,7 +8,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window, rider_can_load_at_hub
+from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window, rider_can_load_at_hub, physical_parcel_ids
 from raahi.live.movement import settle_and_evaluate_simulation, stranded_order_ids
 from raahi.live.replanning import (
     _extend_matrix_with_virtual_nodes,
@@ -174,8 +174,14 @@ def _sync_order_states_to_plan(state: SimulationState, plan: PlanResult) -> None
             ost.status = "failed"
             ost.assigned_visit_id = None
             ost.eta_s = None
+        elif ost.status == "pending" and ost.onboard_physical and ost.assigned_rider in state.rider_states:
+            # An omitted delivery is not a physical unload.
+            ost.assigned_visit_id = None
+            ost.eta_s = None
+            ost.is_delayed = state.sim_time_s > ost.promised_end_s
         else:
             ost.status = "unassigned"
+            ost.onboard_physical = False
             ost.assigned_rider = None
             ost.assigned_visit_id = None
             ost.eta_s = None
@@ -473,10 +479,11 @@ def _apply_disruption(
         if assigned_rid:
             r_route = next((r for r in state.active_plan.routes if r.rider_id == assigned_rid), None)
             rs = state.rider_states.get(assigned_rid)
-            if r_route and rs and r_route.stops and state.sim_time_s >= r_route.departure_s:
+            if r_route and rs and ost.onboard_physical and not rider_can_load_at_hub(state, assigned_rid):
                 if oid not in rs.carried_cancelled_order_ids:
                     rs.carried_cancelled_order_ids.append(oid)
                 carried_back = True
+        ost.onboard_physical = carried_back
         affected = oid
         event_extra = {"order_id": oid, "carried_on_van_to_hub": carried_back, "rider_id": assigned_rid}
         title = f"Order Cancelled: {oid}"
@@ -577,6 +584,19 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
                    if oid in state.order_states and state.order_states[oid].awaiting_hub_pickup}
     if any(not rider_can_load_at_hub(state, rid) for rid in hub_pickups.values()):
         raise ValueError("An urgent parcel is still at the hub; the proposed rider cannot load it. Compute a fresh proposal.")
+
+    # Validate actual post-acceptance custody rather than trusting a serialized
+    # route's peak-load number (including proposals saved by older versions).
+    preview = copy.copy(state)
+    preview.order_states = copy.deepcopy(state.order_states)
+    _sync_order_states_to_plan(preview, new_plan)
+    weights = {order.order_id: order.weight_g for order in state.orders}
+    for rid, rs in state.rider_states.items():
+        if not rs.available:
+            continue
+        projected_load = sum(weights.get(oid, 0) for oid in physical_parcel_ids(preview, rid))
+        if projected_load > state.settings.rider_capacity_g:
+            raise ValueError(f"Rider {rid} capacity exceeded ({projected_load} g). Compute a fresh proposal.")
 
     # Save rollback snapshot BEFORE applying Scenario C (preserving completed delivery timestamps cleanly!)
     state.history_snapshots.append(

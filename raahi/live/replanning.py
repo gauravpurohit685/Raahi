@@ -10,7 +10,7 @@ from typing import Any
 
 from raahi.costs import compute_labour_cost_rs
 from raahi.grouping import build_compatible_visits, make_singleton_visits
-from raahi.live.models import SimulationState, append_timeline_event, respects_rescheduled_window, rider_can_load_at_hub
+from raahi.live.models import SimulationState, append_timeline_event, respects_rescheduled_window, rider_can_load_at_hub, physical_parcel_ids
 from raahi.models import (
     Order,
     ParcelRisk,
@@ -169,8 +169,9 @@ def _split_locked_and_open_stops(
                     order_states[oid].retry_not_before_s is None or st.service_start_s >= order_states[oid].retry_not_before_s
                 ):
                     ost = order_states[oid]
-                    if ost.rescheduled_start_s is not None and (
-                        ost.assigned_rider != route.rider_id or (oid in valid_rescheduled and not respects_rescheduled_window(ost, st))
+                    if ost.assigned_rider != route.rider_id or (
+                        ost.rescheduled_start_s is not None and oid in valid_rescheduled
+                        and not respects_rescheduled_window(ost, st)
                     ):
                         continue
                     open_order_ids.append(oid)
@@ -180,6 +181,16 @@ def _split_locked_and_open_stops(
     open_order_ids.extend(oid for oid, ost in order_states.items()
         if ost.status == "pending" and ost.rescheduled_start_s is not None
         and ost.assigned_rider == route.rider_id and oid not in valid_rescheduled)
+    committed_ids = {
+        oid for st in locked_stops for oid in st.order_ids
+        if oid in order_states and order_states[oid].assigned_visit_id == st.visit_id
+        and respects_rescheduled_window(order_states[oid], st)
+        and (order_states[oid].retry_not_before_s is None
+             or st.service_start_s >= order_states[oid].retry_not_before_s)
+    }
+    open_order_ids.extend(oid for oid, ost in order_states.items()
+        if ost.status == "pending" and ost.onboard_physical
+        and ost.assigned_rider == route.rider_id and oid not in committed_ids)
     return locked_stops, list(dict.fromkeys(open_order_ids))
 
 
@@ -212,11 +223,29 @@ def _offline_rider_stops_and_parcels(
     return locked, pending
 
 
-def _locked_weight_for_replan(locked_stops: list[RouteStop], state: SimulationState, order_map: dict[str, Order]) -> int:
-    """Do not count an obsolete delivery and its new visit as two parcels."""
-    return sum(max(0, st.visit_weight_g - sum(order_map[oid].weight_g for oid in st.order_ids
-        if oid in order_map and oid in state.order_states and state.order_states[oid].status == "pending"
-        and not respects_rescheduled_window(state.order_states[oid], st))) for st in locked_stops)
+def _reserved_load_for_replan(
+    state: SimulationState, rider_id: str, locked_stops: list[RouteStop],
+    suffix_visits: list[VisitGroup], order_map: dict[str, Order],
+    outgoing_ids: set[str] | None = None,
+) -> tuple[int, int]:
+    """Return retained ballast and committed load, excluding the candidate suffix.
+
+    Capacity is deliberately reserved before handovers; a parcel may be removed
+    from its original rider only when another tentative route has taken it.
+    Delivered history contributes no weight. A retry occupies one parcel slot.
+    """
+    suffix_ids = {oid for visit in suffix_visits for oid in visit.order_ids}
+    remaining = physical_parcel_ids(state, rider_id) - suffix_ids - (outgoing_ids or set())
+    committed_ids = {
+        oid for stop in locked_stops for oid in stop.order_ids
+        if oid in remaining and state.order_states[oid].status == "pending"
+        and state.order_states[oid].assigned_visit_id == stop.visit_id
+        and stop.service_end_s > state.sim_time_s
+        and respects_rescheduled_window(state.order_states[oid], stop)
+    }
+    def weight(ids: set[str]) -> int:
+        return sum(order_map[oid].weight_g for oid in ids if oid in order_map)
+    return weight(remaining - committed_ids), weight(committed_ids)
 
 
 def _replay_suffix_for_rider(
@@ -230,7 +259,7 @@ def _replay_suffix_for_rider(
     already_svc_s: int,
     already_travel_s: int,
     departure_s: int,
-    ballast_cancelled_weight_g: int,
+    retained_weight_g: int,
     locked_weight_g: int,
     matrix: TravelMatrix,
     settings: ScenarioSettings,
@@ -239,7 +268,7 @@ def _replay_suffix_for_rider(
     """Simulate locked prefix + candidate suffix visits and return (RiderRoute, transfer_cost_rs)."""
     violations: list[str] = []
     suffix_weight = sum(v.total_weight_g for v in suffix_visits)
-    peak_load_g = locked_weight_g + ballast_cancelled_weight_g + suffix_weight
+    peak_load_g = locked_weight_g + retained_weight_g + suffix_weight
     if peak_load_g > settings.rider_capacity_g:
         violations.append(
             f"Peak load {peak_load_g} g exceeds rider capacity {settings.rider_capacity_g} g."
@@ -248,7 +277,7 @@ def _replay_suffix_for_rider(
     stops_out: list[RouteStop] = list(locked_stops)
     cur_loc = start_loc_id
     cur_time = start_time_s
-    rem_load = ballast_cancelled_weight_g + suffix_weight
+    rem_load = retained_weight_g + suffix_weight
     total_dist = already_dist_m
     total_travel = already_travel_s
     total_wait = already_wait_s
@@ -724,7 +753,7 @@ def evaluate_disruption_and_propose(
                     total_wait_s=0,
                     total_service_s=sum(st.service_end_s - st.service_start_s for st in locked_stops),
                     total_paid_s=rs.incurred_paid_s,
-                    peak_load_g=sum(st.visit_weight_g for st in locked_stops),
+                    peak_load_g=sum(order_map[oid].weight_g for oid in physical_parcel_ids(state, route.rider_id) if oid in order_map),
                     is_feasible=False,
                     violations=[f"Rider {route.rider_id} broken down at {seconds_to_ist(rs.breakdown_at_s or t_now)}."],
                 )
@@ -760,8 +789,9 @@ def evaluate_disruption_and_propose(
         anchor_loc, anchor_t, dep_s, inc_d, inc_w, inc_s, inc_tr = _rider_anchor_for_rolling_horizon(
             route, locked_stops, rs, t_now, settings
         )
-        locked_w = _locked_weight_for_replan(locked_stops, state, order_map)
-        ballast_w = sum(order_map[oid].weight_g for oid in rs.carried_cancelled_order_ids if oid in order_map)
+        ballast_w, locked_w = _reserved_load_for_replan(
+            state, route.rider_id, locked_stops, open_visits, order_map
+        )
         rep_r, _ = _replay_suffix_for_rider(
             route.rider_id,
             locked_stops,
@@ -834,8 +864,6 @@ def evaluate_disruption_and_propose(
     # Identify open orders + physical handover locations if originating from a broken-down or already-departed rider
     locked_by_rider: dict[str, list[RouteStop]] = {}
     anchor_by_rider: dict[str, tuple[str, int, int, int, int, int, int]] = {}
-    ballast_by_rider: dict[str, int] = {}
-    locked_w_by_rider: dict[str, int] = {}
     pool_orders: list[Order] = []
     origin_rider_of: dict[str, str | None] = {}
     handover_req: dict[str, tuple[str, float, float]] = {}
@@ -847,10 +875,6 @@ def evaluate_disruption_and_propose(
             if rs.available else _offline_rider_stops_and_parcels(state, route, order_map)
         )
         locked_by_rider[route.rider_id] = locked_stops
-        locked_w_by_rider[route.rider_id] = _locked_weight_for_replan(locked_stops, state, order_map)
-        ballast_by_rider[route.rider_id] = sum(
-            order_map[oid].weight_g for oid in rs.carried_cancelled_order_ids if oid in order_map
-        )
         anchor_by_rider[route.rider_id] = _rider_anchor_for_rolling_horizon(
             route, locked_stops, rs, t_now, settings
         )
@@ -885,6 +909,11 @@ def evaluate_disruption_and_propose(
     active_rids = [r.rider_id for r in state.active_plan.routes if state.rider_states[r.rider_id].available]
     suffix_by_rider: dict[str, list[VisitGroup]] = {rid: [] for rid in active_rids}
     c_unassigned: list[UnassignedRecord] = []
+
+    def _reserved_for(rid: str, visits: list[VisitGroup]) -> tuple[int, int]:
+        outgoing = {oid for other, assigned in suffix_by_rider.items() if other != rid
+                    for visit in assigned for oid in visit.order_ids}
+        return _reserved_load_for_replan(state, rid, locked_by_rider[rid], visits, order_map, outgoing)
 
     def _effective_handovers_for(rid: str, visits_for_r: list[VisitGroup]) -> dict[str, tuple[str, float, float]]:
         req: dict[str, tuple[str, float, float]] = {}
@@ -926,8 +955,7 @@ def evaluate_disruption_and_propose(
                 inc_s,
                 inc_tr,
                 dep_s,
-                ballast_by_rider[rid],
-                locked_w_by_rider[rid],
+                *_reserved_for(rid, cur_list),
                 aug_matrix,
                 settings,
                 _effective_handovers_for(rid, cur_list),
@@ -949,8 +977,7 @@ def evaluate_disruption_and_propose(
                     inc_s,
                     inc_tr,
                     dep_s,
-                    ballast_by_rider[rid],
-                    locked_w_by_rider[rid],
+                    *_reserved_for(rid, cand_list),
                     aug_matrix,
                     settings,
                     _effective_handovers_for(rid, cand_list),
@@ -1054,8 +1081,7 @@ def evaluate_disruption_and_propose(
             inc_s,
             inc_tr,
             dep_s,
-            ballast_by_rider[rid],
-            locked_w_by_rider[rid],
+            *_reserved_for(rid, suffix_by_rider[rid]),
             aug_matrix,
             settings,
             _effective_handovers_for(rid, suffix_by_rider[rid]),

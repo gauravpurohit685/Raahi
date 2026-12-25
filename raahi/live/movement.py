@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from raahi.costs import compute_labour_cost_rs
-from raahi.live.models import SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window
+from raahi.live.models import SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window, physical_parcel_ids
 from raahi.models import RiderRoute, RouteStop, seconds_to_ist
 from raahi.travel import classify_routing_mode, haversine_metres
 
@@ -191,7 +191,9 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
             if t >= st.service_end_s:
                 for oid in st.order_ids:
                     ost = state.order_states.get(oid)
-                    if ost and ost.status == "pending":
+                    if (ost and ost.status == "pending" and ost.onboard_physical
+                            and ost.assigned_rider == route.rider_id
+                            and ost.assigned_visit_id == st.visit_id):
                         if ost.rescheduled_start_s is not None and (
                             not respects_rescheduled_window(ost, st)
                             or ost.assigned_rider != route.rider_id
@@ -229,7 +231,7 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
         ost.eta_s = None
         ost.is_delayed = t > ost.promised_end_s
     for ost in state.order_states.values():
-        if ost.status == "pending" and ost.rescheduled_start_s is not None and ost.eta_s is None:
+        if ost.status == "pending" and ost.eta_s is None:
             ost.is_delayed = t > ost.promised_end_s
 
     # Compute live rider telemetry, positions, completed/remaining polylines, and incurred travel/time
@@ -253,8 +255,7 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
         # those parcels. Include live custody in telemetry and physical load.
         assigned_oids = list(dict.fromkeys(oid for st in route.stops for oid in st.order_ids))
         assigned_oids = [oid for oid in assigned_oids if not (
-            oid in state.order_states and state.order_states[oid].status == "pending"
-            and state.order_states[oid].rescheduled_start_s is not None
+            oid in state.order_states and state.order_states[oid].status in ("pending", "failed")
             and state.order_states[oid].assigned_rider != route.rider_id
         )]
         assigned_oids.extend(oid for oid, ost in state.order_states.items()
@@ -266,20 +267,9 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
             and oid not in assigned_oids
         )
 
-        # Calculate remaining weight physically carried on this rider (including cancelled parcels still in bag!)
-        pending_load = sum(
-            order_map[oid].weight_g
-            for oid in assigned_oids
-            if oid in order_map
-            and oid in state.order_states
-            and state.order_states[oid].status in ("pending", "failed")
-            and state.order_states[oid].onboard_physical
-        )
-        cancelled_carried_load = sum(
-            order_map[oid].weight_g for oid in rs.carried_cancelled_order_ids if oid in order_map
-        )
-        current_load_g = pending_load + cancelled_carried_load
-        rs.remaining_capacity_g = max(0, settings.rider_capacity_g - current_load_g)
+        # Pending/failed parcels can remain in the bag without a route visit.
+        assigned_oids.extend(oid for oid in sorted(physical_parcel_ids(state, route.rider_id))
+                             if oid not in assigned_oids)
 
         completed_coords_list: list[list[list[float]]] = []
         remaining_coords_list: list[list[list[float]]] = []
@@ -315,10 +305,17 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
             rs.incurred_distance_m = incurred_dist_m
             rs.incurred_paid_s = incurred_paid_s
 
-        # Once rider reaches returned state, drop cancelled physical returns back at hub
-        if rs.status == "returned" and rs.carried_cancelled_order_ids:
+        # Unload cancelled/failed returns at the hub, but do not erase any
+        # remaining pending parcel's reserved capacity.
+        if rs.status == "returned":
+            for oid in physical_parcel_ids(state, route.rider_id):
+                ost = state.order_states.get(oid)
+                if ost and ost.status in ("cancelled", "failed"):
+                    ost.onboard_physical = False
             rs.carried_cancelled_order_ids.clear()
-            rs.remaining_capacity_g = settings.rider_capacity_g
+        current_load_g = sum(order_map[oid].weight_g
+                             for oid in physical_parcel_ids(state, route.rider_id) if oid in order_map)
+        rs.remaining_capacity_g = max(0, settings.rider_capacity_g - current_load_g)
 
         total_incurred_dist_m += incurred_dist_m
         total_incurred_paid_s += incurred_paid_s

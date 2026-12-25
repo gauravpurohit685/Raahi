@@ -76,6 +76,16 @@ def respects_rescheduled_window(ost: LiveOrderState | None, stop: Any) -> bool:
     )
 
 
+def physical_parcel_ids(state: SimulationState, rider_id: str) -> set[str]:
+    """Live custody, independent of whether a parcel has a planned stop."""
+    rs = state.rider_states[rider_id]
+    return {
+        oid for oid, ost in state.order_states.items()
+        if ost.assigned_rider == rider_id and ost.onboard_physical
+        and ost.status in ("pending", "failed")
+    } | set(rs.carried_cancelled_order_ids)
+
+
 def rider_can_load_at_hub(state: SimulationState, rider_id: str) -> bool:
     """A waiting parcel can be loaded only by an available rider at the hub."""
     rs = state.rider_states.get(rider_id)
@@ -189,7 +199,7 @@ def init_simulation_state(
             promised_end_s=o.effective_end_s,
             is_delayed=bool(eta_info and eta_info[2] > o.effective_end_s),
             failure_prob=eta_info[3] if eta_info else 0.0,
-            onboard_physical=True,
+            onboard_physical=eta_info is not None,
             confirmed_window_ist=(
                 f"{seconds_to_ist(o.confirmed_start_s)}–{seconds_to_ist(o.confirmed_end_s)}"
                 if o.has_confirmation
