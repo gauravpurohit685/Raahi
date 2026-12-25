@@ -722,3 +722,42 @@ def test_repriced_explanation_survives_proposal_decision():
     expected = state.pending_proposal["explanation"]
     view = reject_pending_proposal(state, prop["proposal_id"])["simulation"]
     assert view["timeline"][0]["details"]["explanation"] == expected
+
+
+def test_snapshot_sequence_is_monotonic_even_at_same_clock_and_after_reset(monkeypatch):
+    from raahi.live.models import SimulationSnapshotSequencer
+
+    monkeypatch.setattr("raahi.live.models.time.time_ns", lambda: 1800000000000000000)
+    seq = SimulationSnapshotSequencer()
+    state, rb, _ = _recovery_fixture()
+    first = seq.capture(settle_and_evaluate_simulation(state))
+    prop = trigger_disruption(state, rb, "traffic_congestion", {"area": "all", "multiplier": 1.2})["proposal"]
+    second = seq.capture(settle_and_evaluate_simulation(state))
+    accept_pending_proposal(state, prop["proposal_id"])
+    third = seq.capture(settle_and_evaluate_simulation(state))
+    reset, _, _ = _recovery_fixture()
+    fourth = seq.capture(settle_and_evaluate_simulation(reset))
+    assert first["sim_time_s"] == second["sim_time_s"] == third["sim_time_s"]
+    assert first["pending_proposal"] is None
+    assert second["pending_proposal"]["proposal_id"] == prop["proposal_id"]
+    assert third["pending_proposal"] is None
+    assert fourth["sim_id"] != first["sim_id"]
+    assert [int(v["snapshot_revision"]) for v in (first, second, third, fourth)] == list(range(1800000000000000000, 1800000000000000004))
+
+
+def test_snapshot_does_not_share_mutable_state_and_reports_order_statuses():
+    from raahi.live.models import SimulationSnapshotSequencer
+
+    state, rb, _ = _recovery_fixture()
+    seq = SimulationSnapshotSequencer()
+    prior = seq.capture(settle_and_evaluate_simulation(state))
+    assert prior["order_statuses"]["P1"] == "pending"
+    assert prior["disruption_count"] == 0
+    trigger_disruption(state, rb, "order_cancellation", {"order_id": "P1"})
+    current = seq.capture(settle_and_evaluate_simulation(state))
+    assert prior["order_statuses"]["P1"] == "pending"
+    assert current["order_statuses"]["P1"] == "cancelled"
+    assert current["disruption_count"] == 1
+    assert len(current["timeline"]) > len(prior["timeline"])
+    state.timeline.clear()
+    assert current["timeline"]

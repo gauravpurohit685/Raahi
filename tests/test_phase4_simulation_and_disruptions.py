@@ -300,3 +300,26 @@ def test_api_customer_token_isolation_concurrency_and_demo_mode(tmp_path: Path) 
         assert d10.status_code == 200 and d10.json()["simulation"]["pending_proposal"] is None
         d_rst = client.post("/api/v1/demo-mode/reset")
         assert d_rst.status_code == 200 and d_rst.json()["simulation"]["status"] == "idle"
+
+
+def test_service_snapshot_revisions_across_controls_reset_and_customer_tracking(tmp_path):
+    svc = RaahiService(db_path=tmp_path / "snapshot_revision.sqlite3")
+    try:
+        first = svc.get_simulation_snapshot()
+        started = svc.control_simulation("start")
+        paused = svc.control_simulation("pause")
+        reset = svc.control_simulation("reset")
+        assert first["sim_id"] == started["sim_id"] == paused["sim_id"]
+        assert reset["sim_id"] != first["sim_id"]
+        assert reset["status"] == "idle"
+        revisions = [int(s["snapshot_revision"]) for s in (first, started, paused, reset)]
+        assert revisions == sorted(set(revisions))
+        token = svc.list_customer_demo_tokens()[0]["token"]
+        customer = svc.get_customer_track_view(token)
+        assert customer is not None
+        assert int(customer["snapshot_revision"]) > revisions[-1]
+        assert "order_statuses" not in customer  # Single-order portal must remain isolated.
+        new_snapshot = svc.get_simulation_snapshot()
+        assert int(new_snapshot["snapshot_revision"]) > int(customer["snapshot_revision"])
+    finally:
+        svc.close()
