@@ -10,7 +10,7 @@ from typing import Any
 
 from raahi.costs import compute_labour_cost_rs
 from raahi.grouping import build_compatible_visits, make_singleton_visits
-from raahi.live.models import SimulationState, append_timeline_event, respects_rescheduled_window
+from raahi.live.models import SimulationState, append_timeline_event, respects_rescheduled_window, rider_can_load_at_hub
 from raahi.models import (
     Order,
     ParcelRisk,
@@ -601,6 +601,11 @@ def evaluate_disruption_and_propose(
     t_now = state.sim_time_s
     settings = state.settings
     order_map = {o.order_id: o for o in state.orders}
+    hub_orders = {oid: order_map[oid] for oid, ost in state.order_states.items()
+                  if oid in order_map and ost.status == "unassigned" and ost.awaiting_hub_pickup}
+    if new_order is not None:
+        hub_orders.setdefault(new_order.order_id, new_order)
+    hub_riders = {rid for rid in state.rider_states if rider_can_load_at_hub(state, rid)}
     for oid, ost in state.order_states.items():
         if oid in order_map and ost.retry_not_before_s is not None:
             order_map[oid] = replace(order_map[oid], window_start_s=max(order_map[oid].window_start_s, ost.retry_not_before_s))
@@ -627,8 +632,8 @@ def evaluate_disruption_and_propose(
         virtual_nodes.append((f"CUR_{rid}", rs.lat, rs.lon))
         if not rs.available and rs.breakdown_lat is not None and rs.breakdown_lon is not None:
             virtual_nodes.append((f"HANDOVER_{rid}", rs.breakdown_lat, rs.breakdown_lon))
-    if new_order is not None:
-        virtual_nodes.append((new_order.entrance_id, new_order.lat, new_order.lon))
+    for order in hub_orders.values():
+        virtual_nodes.append((order.entrance_id, order.lat, order.lon))
 
     aug_matrix = _extend_matrix_with_virtual_nodes(state.effective_matrix, virtual_nodes, settings)
 
@@ -729,11 +734,11 @@ def evaluate_disruption_and_propose(
         )
         b_routes.append(rep_r)
 
-    if new_order is not None:
+    for order in hub_orders.values():
         b_unassigned.append(
             UnassignedRecord(
-                order_id=new_order.order_id,
-                entrance_id=new_order.entrance_id,
+                order_id=order.order_id,
+                entrance_id=order.entrance_id,
                 reason_code="urgent_order_unassigned_static",
                 detail="Urgent order cannot be served without dynamic insertion.",
             )
@@ -818,9 +823,9 @@ def evaluate_disruption_and_propose(
                 # Active rider already out on road: cross-rider transfer requires physical handover
                 pass
 
-    if new_order is not None:
-        pool_orders.append(new_order)
-        origin_rider_of[new_order.order_id] = None
+    for order in hub_orders.values():
+        pool_orders.append(order)
+        origin_rider_of[order.order_id] = None
 
     if retry_order is not None:
         pool_orders.append(retry_order)
@@ -857,6 +862,8 @@ def evaluate_disruption_and_propose(
         best_choice: tuple[float, str, list[VisitGroup]] | None = None
         cand_rids = sorted(active_rids, key=lambda x: (0 if x == preferred_rid else 1, x))
         for rid in cand_rids:
+            if any(oid in hub_orders for oid in v.order_ids) and rid not in hub_riders:
+                continue
             # A failed parcel is still physically carried by its original rider.
             if retry_order is not None and retry_order.order_id in v.order_ids and rid != origin_rider_of[retry_order.order_id]:
                 continue
@@ -973,6 +980,10 @@ def evaluate_disruption_and_propose(
                 )
 
     # Assemble Scenario C routes + compute transfer fees
+    if not hub_riders:
+        c_unassigned = [replace(u, reason_code="urgent_awaiting_hub_pickup",
+            detail="Urgent parcel remains at the hub; no available rider is there to load it.")
+            if u.order_id in hub_orders else u for u in c_unassigned]
     c_routes: list[RiderRoute] = []
     c_transfer_total = prev_transfer_rs
     c_new_transfers: dict[str, float] = {}

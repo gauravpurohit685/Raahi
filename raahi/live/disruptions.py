@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
+import math
 import time
 from dataclasses import replace
 from typing import Any
 
-from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window
+from raahi.live.models import LiveOrderState, SimulationState, append_timeline_event, previous_plan_restore_block_reason, respects_rescheduled_window, rider_can_load_at_hub
 from raahi.live.movement import settle_and_evaluate_simulation, stranded_order_ids
 from raahi.live.replanning import (
     _extend_matrix_with_virtual_nodes,
@@ -150,6 +151,9 @@ def _sync_order_states_to_plan(state: SimulationState, plan: PlanResult) -> None
             ost.eta_s = eta_s
             ost.is_delayed = eta_s > ost.promised_end_s
             ost.failure_prob = p
+            if ost.awaiting_hub_pickup:
+                ost.awaiting_hub_pickup = False
+                ost.onboard_physical = True
         elif (
             ost.status == "pending"
             and ost.assigned_rider in state.rider_states
@@ -382,13 +386,22 @@ def _apply_disruption(
         ent_id = str(params.get("entrance_id", "E_URG01")).strip() or f"E_{oid}"
         lat = float(params.get("lat", 12.9155))
         lon = float(params.get("lon", 77.6412))
+        if not math.isfinite(lat) or not math.isfinite(lon) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("Urgent order coordinates must be finite, valid latitude and longitude.")
+        if ent_id == settings.depot_id or ent_id.startswith(("CUR_", "HANDOVER_")):
+            raise ValueError("Urgent order entrance ID is reserved for routing infrastructure.")
+        if ent_id in state.base_matrix.coords:
+            old_lat, old_lon = state.base_matrix.coords[ent_id]
+            if abs(old_lat - lat) > 1e-6 or abs(old_lon - lon) > 1e-6:
+                raise ValueError("Entrance ID already exists with different coordinates; use a unique entrance ID.")
         weight_g = int(params.get("weight_g", 1100))
         if weight_g <= 0 or weight_g > settings.rider_capacity_g:
             raise ValueError(f"Weight must be between 1 and {settings.rider_capacity_g} g.")
         ws = ist_to_seconds(str(params.get("window_start_ist", "14:00")))
         we = ist_to_seconds(str(params.get("window_end_ist", "17:30")))
-        if we <= max(ws, state.sim_time_s) + 300:
-            raise ValueError("Urgent order window must end at least 5 minutes after current simulated time.")
+        svc_s = (settings.entry_service_min + settings.per_parcel_service_min) * 60
+        if max(ws, state.sim_time_s, settings.shift_start_s) + svc_s > min(we, settings.shift_end_s):
+            raise ValueError("Urgent order window must allow service within the rider shift.")
         payment = "COD" if str(params.get("payment", "COD")).upper() == "COD" else "prepaid"
         addr_type = "office" if str(params.get("address_type", "home")).lower() == "office" else "home"
 
@@ -418,11 +431,14 @@ def _apply_disruption(
         p_init = rb.score_order_slot(new_order_obj, slot_for_time(max(ws, state.sim_time_s)))[0] if rb.available else 0.0
         state.order_states[oid] = LiveOrderState(
             order_id=oid,
-            status="pending",
+            status="unassigned",
             promised_end_s=we,
             failure_prob=p_init,
-            onboard_physical=True,
+            onboard_physical=False,
+            awaiting_hub_pickup=True,
         )
+        if state.status == "completed":
+            state.status = "paused"
         affected = oid
         title = f"Urgent Order Inserted: {oid}"
         summary = (
@@ -435,9 +451,10 @@ def _apply_disruption(
         if oid not in order_map:
             raise ValueError(f"Order '{oid}' not found.")
         ost = state.order_states[oid]
-        if ost.status != "pending":
+        if ost.status != "pending" and not (ost.status == "unassigned" and ost.awaiting_hub_pickup):
             raise ValueError(f"Order '{oid}' is '{ost.status}' and cannot be cancelled.")
         ost.status = "cancelled"
+        ost.awaiting_hub_pickup = False
         ost.failure_prob = 0.0
         assigned_rid = ost.assigned_rider
         carried_back = False
@@ -543,6 +560,12 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
     if prop["created_at_s"] != state.sim_time_s or prop["created_disruption_count"] != state.disruption_count:
         raise ValueError("This proposal is stale. Reject it and compute a fresh proposal from the current simulation.")
 
+    new_plan = deserialize_plan(prop["proposed_plan_serialized"])
+    hub_pickups = {oid: r.rider_id for r in new_plan.routes for st in r.stops for oid in st.order_ids
+                   if oid in state.order_states and state.order_states[oid].awaiting_hub_pickup}
+    if any(not rider_can_load_at_hub(state, rid) for rid in hub_pickups.values()):
+        raise ValueError("An urgent parcel is still at the hub; the proposed rider cannot load it. Compute a fresh proposal.")
+
     # Save rollback snapshot BEFORE applying Scenario C (preserving completed delivery timestamps cleanly!)
     state.history_snapshots.append(
         {
@@ -554,6 +577,7 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
             "trigger_event": prop["trigger_event"],
             "active_plan": _serialize_plan(state.active_plan),
             "rider_transfer_costs": {rid: rs.transfer_cost_rs for rid, rs in state.rider_states.items()},
+            "hub_pickup_committed": sorted(hub_pickups),
             "availability_invalidated": any(
                 ost.status == "pending" and ost.rescheduled_start_s is not None
                 and not any(oid in st.order_ids and respects_rescheduled_window(ost, st)
@@ -563,7 +587,6 @@ def accept_pending_proposal(state: SimulationState, proposal_id: str | None = No
         }
     )
 
-    new_plan = deserialize_plan(prop["proposed_plan_serialized"])
     state.active_plan = new_plan
     # Only an accepted, feasible new visit can reactivate a failed parcel.
     activated = []

@@ -380,7 +380,12 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
         )
 
     # Check if all active riders completed their shifts & no pending orders remain
-    any_pending = any(ost.status == "pending" for ost in state.order_states.values())
+    any_pending = any(ost.status == "pending" or (
+        ost.status == "unassigned" and ost.awaiting_hub_pickup
+        and oid in order_map and max(t, order_map[oid].effective_start_s)
+        + (settings.entry_service_min + settings.per_parcel_service_min) * 60
+        <= min(settings.shift_end_s, order_map[oid].effective_end_s)
+    ) for oid, ost in state.order_states.items())
     all_returned_or_idle = all(
         (not rs.available) or rs.status in ("returned", "at_depot_idle")
         for rs in state.rider_states.values()
@@ -451,11 +456,13 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
     # projected retry each, rather than a normal delivery-risk probability.
     # Do not charge future travel or active-route labour for broken riders.
     stranded_retry_rs = len(stranded_ids) * settings.retry_cost_rs
+    hub_retry_rs = sum(settings.retry_cost_rs for ost in state.order_states.values()
+                       if ost.status == "unassigned" and ost.awaiting_hub_pickup)
     pending_exp_retry = sum(
         ost.failure_prob * settings.retry_cost_rs
         for oid, ost in state.order_states.items()
         if ost.status == "pending" and oid not in stranded_ids
-    ) + stranded_retry_rs
+    ) + stranded_retry_rs + hub_retry_rs
     incurred_travel_rs = (total_incurred_dist_m / 1000.0) * settings.travel_rate_per_km
     if settings.payment_model == "fixed_shift":
         incurred_labour_rs = compute_labour_cost_rs(0.0, settings)
@@ -519,6 +526,8 @@ def settle_and_evaluate_simulation(state: SimulationState) -> dict[str, Any]:
             "contact_cost_rs": round(state.incurred_contact_rs, 2),
         },
         "stranded_order_ids": sorted(stranded_ids),
+        "hub_waiting_order_ids": sorted(oid for oid, ost in state.order_states.items()
+                                        if ost.status == "unassigned" and ost.awaiting_hub_pickup),
         "riders": riders_telemetry,
         "stop_markers": stop_markers,
         "active_disruptions": {

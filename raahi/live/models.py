@@ -40,6 +40,7 @@ class LiveOrderState:
     retry_not_before_s: int | None = None
     rescheduled_start_s: int | None = None
     rescheduled_end_s: int | None = None
+    awaiting_hub_pickup: bool = False
     onboard_physical: bool = True
     transferred_from_rider: str | None = None
     landmark_note: str = ""
@@ -73,6 +74,15 @@ def respects_rescheduled_window(ost: LiveOrderState | None, stop: Any) -> bool:
         (ost.rescheduled_start_s is None or stop.service_start_s >= ost.rescheduled_start_s)
         and (ost.rescheduled_end_s is None or stop.service_end_s <= ost.rescheduled_end_s)
     )
+
+
+def rider_can_load_at_hub(state: SimulationState, rider_id: str) -> bool:
+    """A waiting parcel can be loaded only by an available rider at the hub."""
+    rs = state.rider_states.get(rider_id)
+    route = next((r for r in state.active_plan.routes if r.rider_id == rider_id), None)
+    return bool(rs and rs.available and route and (
+        not route.stops or state.sim_time_s <= route.departure_s or state.sim_time_s >= route.return_arrival_s
+    ))
 
 
 @dataclass
@@ -118,6 +128,8 @@ def previous_plan_restore_block_reason(state: SimulationState) -> str | None:
     if not state.history_snapshots:
         return None
     snap = state.history_snapshots[-1]
+    if snap.get("hub_pickup_committed"):
+        return "Cannot restore after loading an urgent parcel from the hub. Compute a new route proposal."
     if snap.get("availability_invalidated"):
         return "Cannot restore a route that violates the customer's updated availability. Compute a new route proposal."
     if snap.get("retry_activated"):
